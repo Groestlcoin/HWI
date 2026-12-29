@@ -18,6 +18,7 @@ class Chain(Enum):
     TEST = 1 #: Groestlcoin Test network
     REGTEST = 2 #: Groestlcoin Core Regression Test network
     SIGNET = 3 #: Groestlcoin Signet
+    TESTNET4 = 4 #: Groestlcoin Testnet4
 
     def __str__(self) -> str:
         return str(self.name).lower()

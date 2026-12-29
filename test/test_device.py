@@ -14,9 +14,10 @@ import unittest
 from typing import Dict
 
 from authproxy import AuthServiceProxy, JSONRPCException
+from hwilib import _bech32 as bech32
 from hwilib._base58 import xpub_to_pub_hex, to_address, decode
 from hwilib._cli import process_commands
-from hwilib.descriptor import AddChecksum, parse_descriptor, PubkeyProvider
+from hwilib.descriptor import AddChecksum, parse_descriptor, PubkeyProvider, RegisteredDescriptor
 from hwilib.key import ExtendedKey, KeyOriginInfo
 from hwilib.psbt import PSBT
 
@@ -35,6 +36,8 @@ class DeviceEmulator():
         self.strict_bip48 = None
         self.include_xpubs = None
         self.supports_device_multiple_multisig = None
+        self.supports_legacy = None
+        self.supports_arbitrary_keypool_paths = True
 
     def start(self):
         assert self.type is not None
@@ -49,6 +52,7 @@ class DeviceEmulator():
         assert self.strict_bip48 is not None
         assert self.include_xpubs is not None
         assert self.supports_device_multiple_multisig is not None
+        assert self.supports_legacy is not None
 
     def stop(self):
         pass
@@ -66,7 +70,7 @@ class Bitcoind():
 
         def get_free_port():
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind(("", 0))
+            s.bind(("127.0.0.1", 0))
             s.listen(1)
             port = s.getsockname()[1]
             s.close()
@@ -94,6 +98,10 @@ class Bitcoind():
         cookie_path = os.path.join(self.datadir, "regtest", ".cookie")
         while not os.path.exists(cookie_path):
             time.sleep(0.5)
+            # Prevent CI from lingering until timeout:
+            if self.bitcoind_proc.poll() is not None:
+                raise RuntimeError(f"bitcoind failed with exit code {self.bitcoind_proc.poll()}")
+
         # Read .cookie file to get user and pass
         with open(cookie_path) as f:
             self.userpass = f.readline().lstrip().rstrip()
@@ -131,7 +139,7 @@ class Bitcoind():
         return c
 
 class DeviceTestCase(unittest.TestCase):
-    def __init__(self, bitcoind, emulator=None, interface='library', methodName='runTest'):
+    def __init__(self, bitcoind, emulator: DeviceEmulator = None, interface='library', methodName='runTest'):
         super(DeviceTestCase, self).__init__(methodName)
         self.bitcoind = bitcoind
         self.rpc = bitcoind.rpc
@@ -158,17 +166,17 @@ class DeviceTestCase(unittest.TestCase):
             cli_args.append(shlex.quote(arg))
         if self.interface == 'cli':
             proc = subprocess.Popen(['hwi ' + ' '.join(cli_args)], stdout=subprocess.PIPE, shell=True)
-            result = proc.communicate()
+            result = proc.communicate(timeout=60)
             return json.loads(result[0].decode())
         elif self.interface == 'bindist':
             proc = subprocess.Popen(['../dist/hwi ' + ' '.join(cli_args)], stdout=subprocess.PIPE, shell=True)
-            result = proc.communicate()
+            result = proc.communicate(timeout=60)
             return json.loads(result[0].decode())
         elif self.interface == 'stdin':
             args = [f'"{arg}"' for arg in args]
             input_str = '\n'.join(args) + '\n'
             proc = subprocess.Popen(['hwi', '--stdin'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            result = proc.communicate(input_str.encode())
+            result = proc.communicate(input_str.encode(), timeout=120)
             return json.loads(result[0].decode())
         else:
             return process_commands(args)
@@ -189,6 +197,29 @@ class DeviceTestCase(unittest.TestCase):
         self.rpc.createwallet(wallet_name=wallet_name, disable_private_keys=True, descriptors=True)
         self.wrpc = self.bitcoind.get_wallet_rpc(wallet_name)
         self.wpk_rpc = self.bitcoind.get_wallet_rpc("supply")
+
+    def sign_and_finalize(self, psbt: str, *signtx_args: str) -> Dict:
+        """Sign a PSBT with the device and assert that it finalizes."""
+        sign_res = self.do_command(
+            self.dev_args + ["signtx", *signtx_args, psbt]
+        )
+        self.assertNotIn("error", sign_res)
+        self.assertTrue(sign_res["signed"])
+
+        finalize_res = self.wrpc.finalizepsbt(sign_res["psbt"])
+        self.assertTrue(finalize_res["complete"])
+        return finalize_res
+
+    def _set_global_xpubs(
+        self,
+        psbt: str,
+        xpubs: Dict[bytes, KeyOriginInfo],
+    ) -> str:
+        """Replace a PSBT's global xpub map."""
+        psbt_obj = PSBT()
+        psbt_obj.deserialize(psbt)
+        psbt_obj.xpub = xpubs
+        return psbt_obj.serialize()
 
     def setUp(self):
         self.emulator.start()
@@ -274,6 +305,7 @@ class TestGetKeypool(DeviceTestCase):
         for arg in getkeypool_args:
             with self.subTest(addrtype=arg[0]):
                 desc = self.do_command(self.dev_args + ["getkeypool", "--addr-type", arg[0], "0", "20"])
+                self.assertIsInstance(desc, list, f"getkeypool returned error: {desc}")
                 import_result = self.wrpc.importdescriptors(desc)
                 self.assertTrue(import_result[0]["success"])
                 for _ in range(0, 21):
@@ -288,6 +320,7 @@ class TestGetKeypool(DeviceTestCase):
         self.assertEqual(all_keypool_desc, descs)
 
         keypool_desc = self.do_command(self.dev_args + ['getkeypool', "--addr-type", "sh_wit", '--account', '3', '0', '20'])
+        self.assertIsInstance(keypool_desc, list, f"getkeypool returned error: {keypool_desc}")
         import_result = self.wrpc.importdescriptors(keypool_desc)
         self.assertTrue(import_result[0]['success'])
         for _ in range(0, 21):
@@ -296,6 +329,7 @@ class TestGetKeypool(DeviceTestCase):
             addr_info = self.wrpc.getaddressinfo(self.wrpc.getrawchangeaddress('p2sh-segwit'))
             self.assertTrue(addr_info['hdkeypath'].startswith("m/49h/1h/3h/1/"))
         keypool_desc = self.do_command(self.dev_args + ['getkeypool', '--account', '3', '0', '20'])
+        self.assertIsInstance(keypool_desc, list, f"getkeypool returned error: {keypool_desc}")
         import_result = self.wrpc.importdescriptors(keypool_desc)
         self.assertTrue(import_result[0]['success'])
         for _ in range(0, 21):
@@ -304,12 +338,14 @@ class TestGetKeypool(DeviceTestCase):
             addr_info = self.wrpc.getaddressinfo(self.wrpc.getrawchangeaddress('bech32'))
             self.assertTrue(addr_info['hdkeypath'].startswith("m/84h/1h/3h/1/"))
 
-        keypool_desc = self.do_command(self.dev_args + ['getkeypool', '--path', 'm/0h/0h/4h/*', '0', '20'])
-        import_result = self.wrpc.importdescriptors(keypool_desc)
-        self.assertTrue(import_result[0]['success'])
-        for _ in range(0, 21):
-            addr_info = self.wrpc.getaddressinfo(self.wrpc.getnewaddress('', 'bech32'))
-            self.assertTrue(addr_info['hdkeypath'].startswith("m/0h/0h/4h/"))
+        if self.emulator.supports_arbitrary_keypool_paths:
+            keypool_desc = self.do_command(self.dev_args + ['getkeypool', '--path', 'm/0h/0h/4h/*', '0', '20'])
+            self.assertIsInstance(keypool_desc, list, f"getkeypool returned error: {keypool_desc}")
+            import_result = self.wrpc.importdescriptors(keypool_desc)
+            self.assertTrue(import_result[0]['success'])
+            for _ in range(0, 21):
+                addr_info = self.wrpc.getaddressinfo(self.wrpc.getnewaddress('', 'bech32'))
+                self.assertTrue(addr_info['hdkeypath'].startswith("m/0h/0h/4h/"))
 
         keypool_desc = self.do_command(self.dev_args + ['getkeypool', '--path', '/0h/0h/4h/*', '0', '20'])
         self.assertEqual(keypool_desc['error'], 'Path must start with m/')
@@ -359,10 +395,7 @@ class TestSignTx(DeviceTestCase):
 
         if not unknown_inputs:
             # Just do the normal signing process to test "all inputs" case
-            sign_res = self.do_command(self.dev_args + ['signtx', psbt])
-            finalize_res = self.wrpc.finalizepsbt(sign_res['psbt'])
-            self.assertTrue(sign_res["signed"])
-            self.assertTrue(finalize_res["complete"])
+            finalize_res = self.sign_and_finalize(psbt)
         else:
             # Sign only input one on first pass
             # then rest on second pass to test ability to successfully
@@ -397,7 +430,7 @@ class TestSignTx(DeviceTestCase):
             self.assertTrue(first_sign_res["signed"])
             self.assertTrue(single_input == self.wrpc.finalizepsbt(first_sign_res['psbt'])['complete'])
             # Second may have nothing to sign (1 input case)
-            # and also may throw an error(e.g., ColdCard)
+            # and also may throw an error
             second_sign_res = self.do_command(self.dev_args + ['signtx', second_psbt])
             if 'psbt' in second_sign_res:
                 if single_input:
@@ -462,7 +495,7 @@ class TestSignTx(DeviceTestCase):
                 xpubs[pubkey_prov.extkey.serialize()] = pubkey_prov.origin
 
             # A fixed key
-            fixed_extkey = ExtendedKey.deserialize("tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ")
+            fixed_extkey = ExtendedKey.deserialize("tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuQ5hwy6")
             fixed_origin = KeyOriginInfo(b"\xde\xad\xbe\xef", [0x80000000])
             desc_pubkeys.append(PubkeyProvider(fixed_origin, fixed_extkey.to_string(), "/0/0").to_string())
             if self.emulator.include_xpubs:
@@ -475,6 +508,7 @@ class TestSignTx(DeviceTestCase):
     def _test_signtx(self, input_types, multisig_types, external, op_return: bool):
         # Import some keys to the watch only wallet and send coins to them
         keypool_desc = self.do_command(self.dev_args + ['getkeypool', '--all', '30', '50'])
+        self.assertIsInstance(keypool_desc, list, f"getkeypool returned error: {keypool_desc}")
         import_result = self.wrpc.importdescriptors(keypool_desc)
         self.assertTrue(import_result[0]['success'])
         sh_wpkh_addr = self.wrpc.getnewaddress('', 'p2sh-segwit')
@@ -487,10 +521,12 @@ class TestSignTx(DeviceTestCase):
         in_amt = 1
         number_inputs = 0
         # Single-sig
-        if "segwit" in input_types:
+        if "segwit" in input_types or "sh_wit" in input_types:
             self.wpk_rpc.sendtoaddress(sh_wpkh_addr, in_amt)
+            number_inputs += 1
+        if "segwit" in input_types or "wit" in input_types:
             self.wpk_rpc.sendtoaddress(wpkh_addr, in_amt)
-            number_inputs += 2
+            number_inputs += 1
         if "legacy" in input_types:
             self.wpk_rpc.sendtoaddress(pkh_addr, in_amt)
             number_inputs += 1
@@ -560,10 +596,7 @@ class TestSignTx(DeviceTestCase):
             )["psbt"]
 
             # We need to modify the psbt to include our xpubs as Core does not include xpubs
-            psbt_obj = PSBT()
-            psbt_obj.deserialize(psbt)
-            psbt_obj.xpub = xpubs
-            psbt = psbt_obj.serialize()
+            psbt = self._set_global_xpubs(psbt, xpubs)
 
             if external:
                 # Sign with unknown inputs in two steps
@@ -576,7 +609,6 @@ class TestSignTx(DeviceTestCase):
 
     # Test wrapper to avoid mixed-inputs signing for Ledger
     def test_signtx(self):
-
         for addrtypes, multisig_types, external, op_return in self.signtx_cases:
             with self.subTest(addrtypes=addrtypes, multisig_types=multisig_types, external=external, op_return=op_return):
                 self._test_signtx(addrtypes, multisig_types, external, op_return)
@@ -584,21 +616,22 @@ class TestSignTx(DeviceTestCase):
     # Make a huge transaction which might cause some problems with different interfaces
     def test_big_tx(self):
         # make a huge transaction
-        keypool_desc = self.do_command(self.dev_args + ["getkeypool", "--account", "10", "--addr-type", "legacy", "0", "100"])
+        keypool_desc = self.do_command(self.dev_args + ["getkeypool", "--account", "10", "--addr-type", "sh_wit", "0", "100"])
+        self.assertIsInstance(keypool_desc, list, f"getkeypool returned error: {keypool_desc}")
         import_result = self.wrpc.importdescriptors(keypool_desc)
         self.assertTrue(import_result[0]['success'])
         outputs = []
         num_inputs = 60
         for i in range(0, num_inputs):
-            outputs.append({self.wrpc.getnewaddress('', 'legacy'): 0.001})
-        outputs.append({self.wrpc.getnewaddress("", "legacy"): 10})
+            outputs.append({self.wrpc.getnewaddress('', "p2sh-segwit"): 0.001})
+        outputs.append({self.wrpc.getnewaddress("", "p2sh-segwit"): 10})
         psbt = self.wpk_rpc.walletcreatefundedpsbt([], outputs, 0, {}, True)['psbt']
         psbt = self.wpk_rpc.walletprocesspsbt(psbt)['psbt']
         tx = self.wpk_rpc.finalizepsbt(psbt)['hex']
         self.wpk_rpc.sendrawtransaction(tx)
         self.wpk_rpc.generatetoaddress(10, self.wpk_rpc.getnewaddress())
         inputs = self.wrpc.listunspent()
-        psbt = self.wrpc.walletcreatefundedpsbt(inputs, [{self.wpk_rpc.getnewaddress('', 'legacy'): 0.001 * num_inputs}])['psbt']
+        psbt = self.wrpc.walletcreatefundedpsbt(inputs, [{self.wpk_rpc.getnewaddress('', "p2sh-segwit"): 0.001 * num_inputs}])['psbt']
         # For cli, this should throw an exception
         try:
             result = self.do_command(self.dev_args + ['signtx', psbt])
@@ -614,9 +647,14 @@ class TestSignTx(DeviceTestCase):
 class TestDisplayAddress(DeviceTestCase):
     def test_display_address_path(self):
         result = self.do_command(self.dev_args + ['displayaddress', "--addr-type", "legacy", '--path', 'm/44h/1h/0h/0/0'])
-        self.assertNotIn('error', result)
-        self.assertNotIn('code', result)
-        self.assertIn('address', result)
+        if self.emulator.supports_legacy:
+            self.assertNotIn('error', result)
+            self.assertNotIn('code', result)
+            self.assertIn('address', result)
+        else:
+            self.assertIn('error', result)
+            self.assertIn('code', result)
+            self.assertEqual(result['code'], -9)
 
         result = self.do_command(self.dev_args + ['displayaddress', "--addr-type", "sh_wit", '--path', 'm/49h/1h/0h/0/0'])
         self.assertNotIn('error', result)
@@ -657,9 +695,14 @@ class TestDisplayAddress(DeviceTestCase):
 
         # Legacy address
         result = self.do_command(self.dev_args + ['displayaddress', '--desc', 'pkh([' + self.emulator.fingerprint + '/44h/1h/0h]' + legacy_account_xpub + '/0/0)'])
-        self.assertNotIn('error', result)
-        self.assertNotIn('code', result)
-        self.assertIn('address', result)
+        if self.emulator.supports_legacy:
+            self.assertNotIn('error', result)
+            self.assertNotIn('code', result)
+            self.assertIn('address', result)
+        else:
+            self.assertIn('error', result)
+            self.assertIn('code', result)
+            self.assertEqual(result['code'], -9)
 
         # Should check xpub
         result = self.do_command(self.dev_args + ['displayaddress', '--desc', 'wpkh([' + self.emulator.fingerprint + '/84h/1h/0h]' + "not_and_xpub" + '/0/0)'])
@@ -755,3 +798,169 @@ class TestSignMessage(DeviceTestCase):
     def test_bad_path(self):
         result = self.do_command(self.dev_args + ['signmessage', "Message signing test", 'f'])
         self.assertEqual(result['code'], -7)
+
+class TestRegisterDescriptor(DeviceTestCase):
+    def __init__(
+        self,
+        *args,
+        returns_registration,
+        sorted=True,
+        supports_multiple_policies=True,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.returns_registration = returns_registration
+        self.sorted = sorted
+        self.supports_multiple_policies = supports_multiple_policies
+
+    def setUp(self):
+        super().setUp()
+        self.setup_wallets()
+
+    def _descriptor(self, account: int) -> str:
+        account_path = f"m/48h/1h/{account}h/2h"
+        account_xpub = self.do_command(self.dev_args + ["getxpub", account_path])["xpub"]
+        multi = "sortedmulti" if self.sorted else "multi"
+        cosigner_origin = "[1a0f5425/48h/1h/0h/2h]"
+        return f"wsh({multi}(1,[{self.emulator.fingerprint}{account_path[1:]}]{account_xpub}/<0;1>/*,{cosigner_origin}tpubDF23ETNjCC283QmYZtJp26GqHkSa6Yw6vPqp3UkMsPCvBzRC4dMQzE1U3WwKsFsx3apUkQA4JHQDSmcC3N1yhE2gF1aKJA1CiVtNyCEnuzt/<0;1>/*))" # noqa: E702
+
+    def _register_descriptor(self, name: str, account: int) -> tuple[str, str]:
+        descriptor = self._descriptor(account)
+        result = self.do_command(self.dev_args + ["registerdescriptor", name, descriptor])
+
+        self.assertNotIn("error", result)
+        self.assertIn("registration", result)
+        return descriptor, result["registration"]
+
+    def test_register_descriptor(self):
+        descriptor, reg_str = self._register_descriptor("HWI_testing", 0)
+        desc_name = "HWI_testing"
+        reg = RegisteredDescriptor.deserialize(reg_str)
+        self.assertEqual(reg.name, desc_name)
+        self.assertEqual(reg.descriptor.to_string_no_checksum(), descriptor)
+        self.assertEqual(reg.device_type, self.emulator.type)
+        if self.returns_registration:
+            self.assertGreater(len(reg.registration), 0)
+        else:
+            self.assertEqual(len(reg.registration), 0)
+
+        address_index = 7
+        multipath_index = 1
+        expected_address = self.rpc.deriveaddresses(
+            reg.descriptor.to_string(), [address_index, address_index]
+        )[multipath_index][0]
+        result = self.do_command(self.dev_args + [
+            "displayaddress",
+            "--index", str(address_index),
+            "--multipath-index", str(multipath_index),
+            "--registration", reg_str,
+        ])
+        self.assertNotIn("error", result)
+        self.assertNotIn("code", result)
+        self.assertIn("address", result)
+        self.assertEqual(result["index"], address_index)
+        self.assertEqual(result["multipath_index"], multipath_index)
+        self.assertEqual(
+            bech32.decode("bcrt", expected_address),
+            bech32.decode("tb", result["address"]),
+        )
+        import_result = self.wrpc.importdescriptors([{
+            "desc": AddChecksum(descriptor),
+            "timestamp": "now",
+            "active": True,
+        }])
+        self.assertTrue(import_result[0]["success"])
+
+        self.wpk_rpc.sendtoaddress(self.wrpc.getnewaddress(), 1)
+        self.wpk_rpc.generatetoaddress(6, self.wpk_rpc.getnewaddress())
+        psbt = self.wrpc.walletcreatefundedpsbt(
+            [],
+            [{self.wpk_rpc.getnewaddress(): 0.5}],
+            0,
+            {},
+            True,
+        )["psbt"]
+        for include_xpubs in (False, True):
+            with self.subTest(include_xpubs=include_xpubs):
+                xpubs = {}
+                if include_xpubs:
+                    for provider in reg.descriptor.get_pubkey_providers():
+                        assert provider.extkey is not None
+                        assert provider.origin is not None
+                        xpubs[provider.extkey.serialize()] = provider.origin
+
+                self.sign_and_finalize(
+                    self._set_global_xpubs(psbt, xpubs),
+                    "--registration",
+                    reg_str,
+                )
+
+    def test_sign_multiple_registered_descriptors(self):
+        if not self.supports_multiple_policies:
+            self.skipTest("Device only supports one registered policy per signing call")
+
+        descriptors = []
+        registrations = []
+        for account in range(2):
+            descriptor, registration = self._register_descriptor(f"HWI_testing_{account}", account)
+            descriptors.append(descriptor)
+            registrations.append(registration)
+
+        imports = [{
+            "desc": AddChecksum(descriptor),
+            "timestamp": "now",
+            "range": [0, 0],
+        } for descriptor in descriptors]
+        import_result = self.wrpc.importdescriptors(imports)
+        self.assertTrue(all(result["success"] for result in import_result))
+
+        addresses = [
+            self.rpc.deriveaddresses(AddChecksum(descriptor), [0, 0])[0][0]
+            for descriptor in descriptors
+        ]
+
+        device_descriptors = self.do_command(self.dev_args + ["getdescriptors"])
+        inferred_imports = []
+        for key, internal in (("receive", False), ("internal", True)):
+            descriptor = next(
+                descriptor
+                for descriptor in device_descriptors[key]
+                if descriptor.startswith("wpkh(")
+            )
+            inferred_imports.append({
+                "desc": descriptor,
+                "timestamp": "now",
+                "range": [0, 0],
+                "active": True,
+                "internal": internal,
+            })
+        inferred_result = self.wrpc.importdescriptors(inferred_imports)
+        self.assertTrue(all(result["success"] for result in inferred_result))
+        addresses.append(self.wrpc.getnewaddress("", "bech32"))
+
+        funding_txids = {
+            self.wpk_rpc.sendtoaddress(address, 1)
+            for address in addresses
+        }
+        self.wpk_rpc.generatetoaddress(6, self.wpk_rpc.getnewaddress())
+
+        inputs = [
+            {"txid": utxo["txid"], "vout": utxo["vout"]}
+            for utxo in self.wrpc.listunspent(0, 9999999, addresses)
+            if utxo["txid"] in funding_txids
+        ]
+        self.assertEqual(len(inputs), 3)
+        psbt = self.wrpc.walletcreatefundedpsbt(
+            inputs,
+            [{self.wpk_rpc.getnewaddress(): 3}],
+            0,
+            {"subtractFeeFromOutputs": [0]},
+            True,
+        )["psbt"]
+        self.sign_and_finalize(
+            self._set_global_xpubs(psbt, {}),
+            "--registration",
+            registrations[0],
+            "--registration",
+            registrations[1],
+        )

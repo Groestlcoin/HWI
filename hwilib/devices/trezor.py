@@ -16,7 +16,11 @@ from typing import (
     Tuple,
     Union,
 )
-from ..descriptor import MultisigDescriptor
+from ..descriptor import (
+    Descriptor,
+    MultisigDescriptor,
+    RegisteredDescriptor,
+)
 from ..hwwclient import HardwareWalletClient
 from ..errors import (
     ActionCanceledError,
@@ -78,7 +82,6 @@ from .._serialize import (
 from ..common import (
     AddressType,
     Chain,
-    # hash256,
 )
 from .. import _bech32 as bech32
 from mnemonic import Mnemonic
@@ -356,7 +359,11 @@ class TrezorClient(HardwareWalletClient):
         return xpub
 
     @trezor_exception
-    def sign_tx(self, tx: PSBT) -> PSBT:
+    def sign_tx(
+        self,
+        psbt: PSBT,
+        registered_descriptors: Optional[Set[RegisteredDescriptor]] = None,
+    ) -> PSBT:
         """
         Sign a transaction with the Trezor. There are some limitations to what transactions can be signed.
 
@@ -365,6 +372,8 @@ class TrezorClient(HardwareWalletClient):
         - Send-to-self transactions will result in no prompt for outputs as all outputs will be detected as change.
         - Transactions containing Taproot inputs cannot have external inputs.
         """
+        if registered_descriptors:
+            raise UnavailableActionError("The Trezor does not support BIP388 policy signing")
         self._check_unlocked()
 
         # Get this devices master key fingerprint
@@ -379,7 +388,7 @@ class TrezorClient(HardwareWalletClient):
             # Prepare inputs
             inputs = []
             to_ignore = [] # Note down which inputs whose signatures we're going to ignore
-            for input_num, psbt_in in builtins.enumerate(tx.inputs):
+            for input_num, psbt_in in builtins.enumerate(psbt.inputs):
                 assert psbt_in.prev_txid is not None
                 assert psbt_in.prev_out is not None
                 assert psbt_in.sequence is not None
@@ -444,7 +453,7 @@ class TrezorClient(HardwareWalletClient):
                     to_ignore.append(input_num)
 
                 # Check for multisig
-                is_ms, multisig = parse_multisig(scriptcode, tx.xpub, psbt_in)
+                is_ms, multisig = parse_multisig(scriptcode, psbt.xpub, psbt_in)
                 if is_ms:
                     # Add to txinputtype
                     txinputtype.multisig = multisig
@@ -522,7 +531,7 @@ class TrezorClient(HardwareWalletClient):
             if self.chain != Chain.MAIN:
                 p2pkh_version = b'\x6f'
                 p2sh_version = b'\xc4'
-                bech32_hrp = 'tgrs'
+                bech32_hrp = 'grsrt' if self.chain == Chain.REGTEST else 'tgrs'
             else:
                 p2pkh_version = b'\x24'
                 p2sh_version = b'\x05'
@@ -530,7 +539,7 @@ class TrezorClient(HardwareWalletClient):
 
             # prepare outputs
             outputs = []
-            for psbt_out in tx.outputs:
+            for psbt_out in psbt.outputs:
                 out = psbt_out.get_txout()
                 txoutput = messages.TxOutputType(amount=out.nValue)
                 txoutput.script_type = messages.OutputScriptType.PAYTOADDRESS
@@ -579,7 +588,7 @@ class TrezorClient(HardwareWalletClient):
                 if psbt_out.witness_script or psbt_out.redeem_script:
                     is_ms, multisig = parse_multisig(
                         psbt_out.witness_script or psbt_out.redeem_script,
-                        tx.xpub, psbt_out)
+                        psbt.xpub, psbt_out)
                     if is_ms:
                         txoutput.multisig = multisig
                         if not wit:
@@ -590,7 +599,7 @@ class TrezorClient(HardwareWalletClient):
 
             # Prepare prev txs
             prevtxs = {}
-            for psbt_in in tx.inputs:
+            for psbt_in in psbt.inputs:
                 if psbt_in.non_witness_utxo:
                     prev = psbt_in.non_witness_utxo
 
@@ -619,20 +628,20 @@ class TrezorClient(HardwareWalletClient):
                     prevtxs[ser_uint256(psbt_in.non_witness_utxo.sha256)[::-1]] = t
 
             # Sign the transaction
-            assert tx.tx_version is not None
+            assert psbt.tx_version is not None
             signed_tx = btc.sign_tx(
                 client=self.client,
                 coin_name=self.coin_name,
                 inputs=inputs,
                 outputs=outputs,
                 prev_txes=prevtxs,
-                version=tx.tx_version,
-                lock_time=tx.compute_lock_time(),
+                version=psbt.tx_version,
+                lock_time=psbt.compute_lock_time(),
                 serialize=False,
             )
 
             # Each input has one signature
-            for input_num, (psbt_in, sig) in py_enumerate(list(zip(tx.inputs, signed_tx[0]))):
+            for input_num, (psbt_in, sig) in py_enumerate(list(zip(psbt.inputs, signed_tx[0]))):
                 if input_num in to_ignore:
                     continue
                 for pubkey in psbt_in.hd_keypaths.keys():
@@ -647,7 +656,7 @@ class TrezorClient(HardwareWalletClient):
 
             p += 1
 
-        return tx
+        return psbt
 
     @trezor_exception
     def sign_message(self, message: Union[str, bytes], keypath: str) -> str:
@@ -713,7 +722,7 @@ class TrezorClient(HardwareWalletClient):
             if p.extkey is not None:
                 xpub = p.extkey
                 hd_node = messages.HDNodeType(depth=xpub.depth, fingerprint=int.from_bytes(xpub.parent_fingerprint, 'big'), child_num=xpub.child_num, chain_code=xpub.chaincode, public_key=xpub.pubkey)
-                pubkey_objs.append(messages.HDNodePathType(node=hd_node, address_n=parse_path("m" + p.deriv_path if p.deriv_path is not None else "")))
+                pubkey_objs.append(messages.HDNodePathType(node=hd_node, address_n=p.get_deriv_path(0, 0)))
             else:
                 hd_node = messages.HDNodeType(depth=0, fingerprint=0, child_num=0, chain_code=b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00', public_key=pk)
                 pubkey_objs.append(messages.HDNodePathType(node=hd_node, address_n=[]))
@@ -731,8 +740,7 @@ class TrezorClient(HardwareWalletClient):
             raise BadArgumentError("Unknown address type")
 
         for p in multisig.pubkeys:
-            keypath = p.origin.get_derivation_path() if p.origin is not None else "m/"
-            keypath += p.deriv_path if p.deriv_path is not None else ""
+            keypath = p.get_full_derivation_path(0)
             path = parse_path(keypath)
             try:
                 address = btc.get_address(
@@ -850,6 +858,14 @@ class TrezorClient(HardwareWalletClient):
         elif self.client.features.model == "1":
             return bool(self.client.version >= (1, 10, 6))
         return True
+
+    def register_descriptor(self, name: str, descriptor: 'Descriptor') -> RegisteredDescriptor:
+        """
+        The Trezor does not support registering descriptors
+
+        "raises UnavilableActionError: Always, this function is unavailable
+        """
+        raise UnavailableActionError("The Trezor does not support registering descriptors")
 
 
 def enumerate(password: Optional[str] = None, expert: bool = False, chain: Chain = Chain.MAIN, allow_emulators: bool = False) -> List[Dict[str, Any]]:

@@ -7,9 +7,9 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
-        name: ${{ inputs.device == 'ledger-legacy' && 'ledger' || inputs.device }}-sim
+        name: ${{ inputs.device }}-sim
 
     - if: startsWith(inputs.device, 'trezor-')
       shell: bash
@@ -18,24 +18,24 @@ runs:
         apt-get install -y libsdl2-image-2.0-0 libusb-1.0-0
         tar -xvf trezor-firmware.tar.gz
 
-    - if: startsWith(inputs.device, 'ledger')
+    - if: inputs.device == 'ledger'
       shell: bash
       run: |
         apt-get update
-        apt-get install -y libusb-1.0-0 qemu-user-static
+        apt-get install -y libusb-1.0-0 qemu-user-static gcc-arm-linux-gnueabihf libsdl2-image-dev libvncserver-dev
         tar -xvf speculos.tar.gz
-        poetry run pip install construct flask-restful jsonschema mnemonic pyelftools pillow requests pytesseract
-        pip install construct flask-restful jsonschema mnemonic pyelftools pillow requests pytesseract
+        poetry run pip install -e test/work/speculos
+        pip install -e test/work/speculos
 
     - if: inputs.device == 'ledger'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: ledger_app
 
     - if: inputs.device == 'ledger'
       shell: bash
       run: |
-        mv app.elf test/work/speculos/apps/btc-test.elf
+        mv app.elf test/work/speculos/apps/btc.elf
 
     - if: inputs.device == 'keepkey'
       shell: bash

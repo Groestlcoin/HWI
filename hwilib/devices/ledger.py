@@ -10,13 +10,15 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
     Union,
 )
 
 from ..descriptor import (
+    Descriptor,
     MultisigDescriptor,
-    PubkeyProvider,
+    RegisteredDescriptor,
 )
 from ..hwwclient import HardwareWalletClient
 from ..errors import (
@@ -32,39 +34,29 @@ from ..errors import (
 from ..common import (
     AddressType,
     Chain,
+    hash160,
 )
-from .ledger_bitcoin.client import (
-    createClient,
-    NewClient,
-    LegacyClient,
-    TransportClient,
+from .btchip.bitcoinTransaction import bitcoinTransaction
+from .btchip.btchip import btchip
+from .btchip.btchipComm import (
+    DongleServer,
+    HIDDongleHIDAPI,
 )
-from .ledger_bitcoin.client_base import ApduException
-from .ledger_bitcoin.exception import NotSupportedError
-from .ledger_bitcoin.wallet import (
-    MultisigWallet,
-    WalletPolicy,
-)
-from .ledger_bitcoin.btchip.btchipException import BTChipException
-
-import builtins
-import copy
+from .btchip.btchipException import BTChipException
+from .btchip.btchipUtils import compress_public_key
+import base64
 import hid
+import struct
 
 from ..key import (
     ExtendedKey,
-    get_bip44_purpose,
-    get_bip44_chain,
-    H_,
-    is_standard_path,
-    KeyOriginInfo,
     parse_path,
 )
 from .._script import (
     is_p2sh,
+    is_p2wpkh,
     is_p2wsh,
     is_witness,
-    parse_multisig,
 )
 from ..psbt import PSBT
 import logging
@@ -76,9 +68,7 @@ LEDGER_VENDOR_ID = 0x2c97
 LEDGER_MODEL_IDS = {
     0x10: "ledger_nano_s",
     0x40: "ledger_nano_x",
-    0x50: "ledger_nano_s_plus",
-    0x60: "ledger_stax",
-    0x70: "ledger_flex"
+    0x50: "ledger_nano_s_plus"
 }
 LEDGER_LEGACY_PRODUCT_IDS = {
     0x0001: "ledger_nano_s",
@@ -112,28 +102,6 @@ cancels = [
     0x6985, # BTCHIP_SW_CONDITIONS_OF_USE_NOT_SATISFIED
 ]
 
-# The priority of address types we want for signing.
-# We want to do Taproot first, then segwit, then legacy
-# Higher number is lower priority so that sort does not require reversing.
-signing_priority = {
-    AddressType.TAP: 0,
-    AddressType.WIT: 1,
-    AddressType.SH_WIT: 2,
-    AddressType.LEGACY: 3,
-}
-
-def handle_chip_exception(e: Union[BTChipException, ApduException], func_name: str) -> bool:
-    if e.sw in bad_args:
-        raise BadArgumentError('Bad argument')
-    elif e.sw == 0x6F00: # BTCHIP_SW_TECHNICAL_PROBLEM
-        raise DeviceFailureError(e.message)
-    elif e.sw == 0x6FAA: # BTCHIP_SW_HALTED
-        raise DeviceConnectionError('Device is asleep')
-    elif e.sw in cancels:
-        raise ActionCanceledError('{} canceled'.format(func_name))
-    else:
-        raise e
-
 def ledger_exception(f: Callable[..., Any]) -> Any:
     @wraps(f)
     def func(*args: Any, **kwargs: Any) -> Any:
@@ -142,273 +110,252 @@ def ledger_exception(f: Callable[..., Any]) -> Any:
         except ValueError as e:
             raise BadArgumentError(str(e))
         except BTChipException as e:
-            handle_chip_exception(e, f.__name__)
-        except ApduException as e:
-            e.message = e.data.decode("utf-8")
-            handle_chip_exception(e, f.__name__)
+            if e.sw in bad_args:
+                raise BadArgumentError('Bad argument')
+            elif e.sw == 0x6F00: # BTCHIP_SW_TECHNICAL_PROBLEM
+                raise DeviceFailureError(e.message)
+            elif e.sw == 0x6FAA: # BTCHIP_SW_HALTED
+                raise DeviceConnectionError('Device is asleep')
+            elif e.sw in cancels:
+                raise ActionCanceledError('{} canceled'.format(f.__name__))
+            else:
+                raise e
     return func
 
-# This class extends the HardwareWalletClient for Ledger Nano S and Nano X specific things
+# This class extends the HardwareWalletClient for Ledger Nano S, Nano X and Nano S Plus specific things
 class LedgerClient(HardwareWalletClient):
 
     def __init__(self, path: str, password: Optional[str] = None, expert: bool = False, chain: Chain = Chain.MAIN) -> None:
         super(LedgerClient, self).__init__(path, password, expert, chain)
 
-        is_debug = logging.getLogger().getEffectiveLevel() == logging.DEBUG
+        if path.startswith('tcp'):
+            split_path = path.split(':')
+            server = split_path[1]
+            port = int(split_path[2])
+            self.dongle = DongleServer(server, port, logging.getLogger().getEffectiveLevel() == logging.DEBUG)
+        else:
+            device = hid.device()
+            device.open_path(path.encode())
+            device.set_nonblocking(True)
 
-        try:
-            if path.startswith('tcp'):
-                split_path = path.split(':')
-                server = split_path[1]
-                port = int(split_path[2])
-                self.transport_client = TransportClient(interface="tcp", server=server, port=port, debug=is_debug)
-            else:
-                self.transport_client = TransportClient(interface="hid", debug=is_debug, hid_path=path.encode())
+            self.dongle = HIDDongleHIDAPI(device, True, logging.getLogger().getEffectiveLevel() == logging.DEBUG)
 
-            self.client = createClient(self.transport_client, chain=self.chain, debug=is_debug)
-        except NotSupportedError as e:
-            raise DeviceConnectionError(e.args[2])
+        self.app = btchip(self.dongle)
 
-    @ledger_exception
-    def get_master_fingerprint(self) -> bytes:
-        return self.client.get_master_fingerprint()
+        if self.app.getAppName() not in ["Groestlcoin", "Groestlcoin Test", "app"]:
+            raise UnknownDeviceError("Ledger is not in either the Groestlcoin or Groestlcoin Testnet app")
 
     @ledger_exception
     def get_pubkey_at_path(self, path: str) -> ExtendedKey:
-        path = path.replace("h", "'")
-        path = path.replace("H", "'")
-        try:
-            xpub_str = self.client.get_extended_pubkey(path=path, display=False)
-        except NotSupportedError:
-            # We will get not supported for non-standard paths
-            # If so, try again but with display=True
-            xpub_str = self.client.get_extended_pubkey(path=path, display=True)
-        return ExtendedKey.deserialize(xpub_str)
+        if not check_keypath(path):
+            raise BadArgumentError("Invalid keypath")
+        path = path[2:]
+        path = path.replace('h', '\'')
+        path = path.replace('H', '\'')
+        # This call returns raw uncompressed pubkey, chaincode
+        pubkey = self.app.getWalletPublicKey(path)
+        int_path = parse_path(path)
+        if len(path) > 0:
+            parent_path = ""
+            for ind in path.split("/")[:-1]:
+                parent_path += ind + "/"
+            parent_path = parent_path[:-1]
+
+            # Get parent key fingerprint
+            parent = self.app.getWalletPublicKey(parent_path)
+            fpr = hash160(compress_public_key(parent["publicKey"]))[:4]
+
+            child = int_path[-1]
+        # Special case for m
+        else:
+            child = 0
+            fpr = b"\x00\x00\x00\x00"
+
+        xpub = ExtendedKey(
+            version=ExtendedKey.MAINNET_PUBLIC if self.chain == Chain.MAIN else ExtendedKey.TESTNET_PUBLIC,
+            depth=len(path.split("/")) if len(path) > 0 else 0,
+            parent_fingerprint=fpr,
+            child_num=child,
+            chaincode=pubkey["chainCode"],
+            privkey=None,
+            pubkey=compress_public_key(pubkey["publicKey"]),
+        )
+        return xpub
 
     @ledger_exception
-    def sign_tx(self, tx: PSBT) -> PSBT:
+    def sign_tx(
+        self,
+        psbt: PSBT,
+        registered_descriptors: Optional[Set[RegisteredDescriptor]] = None,
+    ) -> PSBT:
         """
         Sign a transaction with a Ledger device. Not all transactions can be signed by a Ledger.
 
-        The scripts supported depend on the version of the Groestlcoin Application installed on the Ledger.
-
-        For application versions 1.x and 2.0.x:
-
         - Transactions containing both segwit and non-segwit inputs are not entirely supported; only the segwit inputs will be signed in this case.
-
-        For application versions 2.1.x and above:
-
-        - Only keys derived with standard BIP 44, 49, 84, and 86 derivation paths are supported for single signature addresses.
         """
-        master_fp = self.get_master_fingerprint()
+        if registered_descriptors:
+            raise UnavailableActionError("The Ledger does not support BIP388 policy signing")
+        c_tx = psbt.get_unsigned_tx()
+        tx_bytes = c_tx.serialize_with_witness()
 
-        def legacy_sign_tx() -> PSBT:
-            client = self.client
-            if not isinstance(client, LegacyClient):
-                client = LegacyClient(self.transport_client, self.chain)
-            wallet = WalletPolicy("", "wpkh(@0/**)", [""])
-            legacy_input_sigs = client.sign_psbt(tx, wallet, None)
+        # Master key fingerprint
+        master_fpr = hash160(compress_public_key(self.app.getWalletPublicKey('')["publicKey"]))[:4]
+        # An entry per input, each with 0 to many keys to sign with
+        all_signature_attempts: List[List[Tuple[str, bytes]]] = [[]] * len(c_tx.vin)
 
-            for idx, pubkey, sig in legacy_input_sigs:
-                psbt_in = tx.inputs[idx]
-                psbt_in.partial_sigs[pubkey] = sig
-            return tx
+        # Get the app version to determine whether to use Trusted Input for segwit
+        version = self.app.getFirmwareVersion()
+        use_trusted_segwit = (version['major_version'] == 1 and version['minor_version'] >= 4) or version['major_version'] > 1
 
-        if isinstance(self.client, LegacyClient):
-            return legacy_sign_tx()
+        # NOTE: We only support signing Segwit inputs, where we can skip over non-segwit
+        # inputs, or non-segwit inputs, where *all* inputs are non-segwit. This is due
+        # to Ledger's mutually exclusive signing steps for each type.
+        segwit_inputs = []
+        # Legacy style inputs
+        legacy_inputs = []
 
-        # Make a deepcopy of this psbt. We will need to modify it to get signing to work,
-        # which will affect the caller's detection for whether signing occured.
-        psbt2 = copy.deepcopy(tx)
-        if tx.version != 2:
-            psbt2.convert_to_v2()
+        has_segwit = False
+        has_legacy = False
 
-        # Figure out which wallets are signing
-        wallets: Dict[bytes, Tuple[int, AddressType, WalletPolicy, Optional[bytes]]] = {}
-        pubkeys: Dict[int, bytes] = {}
-        for input_num, psbt_in in builtins.enumerate(psbt2.inputs):
-            utxo = None
+        script_codes: List[bytes] = [b""] * len(c_tx.vin)
+
+        # Detect changepath, (p2sh-)p2(w)pkh only
+        change_path = ''
+        for txout, i_num in zip(c_tx.vout, range(len(c_tx.vout))):
+            # Find which wallet key could be change based on hdsplit: m/.../1/k
+            # Wallets shouldn't be sending to change address as user action
+            # otherwise this will get confused
+            for pubkey, origin in psbt.outputs[i_num].hd_keypaths.items():
+                if origin.fingerprint == master_fpr and len(origin.path) > 1 and origin.path[-2] == 1:
+                    # For possible matches, check if pubkey matches possible template
+                    pubkey_hash = hash160(pubkey)
+                    script = txout.scriptPubKey
+                    if script.find(pubkey_hash) != -1 or script.find(hash160(b"\x00\x14" + pubkey_hash)) != -1:
+                        change_path = ''
+                        for index in origin.path:
+                            change_path += str(index) + "/"
+                        change_path = change_path[:-1]
+
+        for txin, psbt_in, i_num in zip(c_tx.vin, psbt.inputs, range(len(c_tx.vin))):
+
+            seq_hex = txin.nSequence.to_bytes(4, byteorder="little").hex()
+
             scriptcode = b""
+            utxo = None
             if psbt_in.witness_utxo:
                 utxo = psbt_in.witness_utxo
             if psbt_in.non_witness_utxo:
-                if psbt_in.prev_txid != psbt_in.non_witness_utxo.hash:
-                    raise BadArgumentError(f"Input {input_num} has a non_witness_utxo with the wrong hash")
-                assert psbt_in.prev_out is not None
-                utxo = psbt_in.non_witness_utxo.vout[psbt_in.prev_out]
-                psbt_in.witness_utxo = utxo # Make sure that all inputs have witness_utxo too as signing mixed will fail
+                if txin.prevout.hash != psbt_in.non_witness_utxo.sha256:
+                    raise BadArgumentError('Input {} has a non_witness_utxo with the wrong hash'.format(i_num))
+                utxo = psbt_in.non_witness_utxo.vout[txin.prevout.n]
             if utxo is None:
-                continue
+                raise Exception("PSBT is missing input utxo information, cannot sign")
             scriptcode = utxo.scriptPubKey
 
-            p2sh = False
             if is_p2sh(scriptcode):
                 if len(psbt_in.redeem_script) == 0:
                     continue
                 scriptcode = psbt_in.redeem_script
-                p2sh = True
 
-            is_wit, wit_ver, _ = is_witness(scriptcode)
+            is_wit, _, _ = is_witness(scriptcode)
 
-            script_addrtype = AddressType.LEGACY
+            segwit_inputs.append({"value": txin.prevout.serialize() + struct.pack("<Q", utxo.nValue), "witness": True, "sequence": seq_hex})
             if is_wit:
-                if p2sh:
-                    if wit_ver == 0:
-                        script_addrtype = AddressType.SH_WIT
-                    else:
-                        raise BadArgumentError("Cannot have witness v1+ in p2sh")
-                else:
-                    if wit_ver == 0:
-                        script_addrtype = AddressType.WIT
-                    elif wit_ver == 1:
-                        script_addrtype = AddressType.TAP
-                    else:
+                if is_p2wsh(scriptcode):
+                    if len(psbt_in.witness_script) == 0:
                         continue
-
-            # Check if P2WSH
-            if is_p2wsh(scriptcode):
-                if len(psbt_in.witness_script) == 0:
+                    scriptcode = psbt_in.witness_script
+                elif is_p2wpkh(scriptcode):
+                    _, _, wit_prog = is_witness(scriptcode)
+                    scriptcode = b"\x76\xa9\x14" + wit_prog + b"\x88\xac"
+                else:
                     continue
-                scriptcode = psbt_in.witness_script
-
-            multisig = parse_multisig(scriptcode)
-            if multisig is not None:
-                k, ms_pubkeys = multisig
-
-                # Figure out the parent xpubs
-                key_exprs: List[str] = []
-                ok = True
-                our_keys = 0
-                for pub in ms_pubkeys:
-                    if pub in psbt_in.hd_keypaths:
-                        pk_origin = psbt_in.hd_keypaths[pub]
-                        if pk_origin.fingerprint == master_fp:
-                            our_keys += 1
-                            pubkeys[input_num] = pub
-                        for xpub_bytes, xpub_origin in psbt2.xpub.items():
-                            xpub = ExtendedKey.from_bytes(xpub_bytes)
-                            if (xpub_origin.fingerprint == pk_origin.fingerprint) and (xpub_origin.path == pk_origin.path[:len(xpub_origin.path)]):
-                                key_exprs.append(PubkeyProvider(xpub_origin, xpub.to_string(), None).to_string(hardened_char="'"))
-                                break
-                        else:
-                            # No xpub, Ledger will not accept this multisig
-                            ok = False
-
-                if not ok:
-                    continue
-
-                # Make and register the MultisigWallet
-                msw = MultisigWallet(f"{k} of {len(key_exprs)} Multisig", script_addrtype, k, key_exprs)
-                msw_id = msw.id
-                if msw_id not in wallets:
-                    _, registered_hmac = self.client.register_wallet(msw)
-                    wallets[msw_id] = (
-                        signing_priority[script_addrtype],
-                        script_addrtype,
-                        msw,
-                        registered_hmac,
-                    )
+                has_segwit = True
             else:
-                def process_origin(origin: KeyOriginInfo) -> None:
-                    if not is_standard_path(origin.path, script_addrtype, self.chain):
-                        # TODO: Deal with non-default wallets
-                        return
-                    policy = self._get_singlesig_default_wallet_policy(script_addrtype, origin.path[2])
-                    wallets[policy.id] = (
-                        signing_priority[script_addrtype],
-                        script_addrtype,
-                        self._get_singlesig_default_wallet_policy(script_addrtype, origin.path[2]),
-                        None, # Wallet hmac
-                    )
+                # We only need legacy inputs in the case where all inputs are legacy, we check
+                # later
+                assert psbt_in.non_witness_utxo is not None
+                ledger_prevtx = bitcoinTransaction(psbt_in.non_witness_utxo.serialize())
+                legacy_inputs.append(self.app.getTrustedInput(ledger_prevtx, txin.prevout.n))
+                legacy_inputs[-1]["sequence"] = seq_hex
+                has_legacy = True
 
-                for key, origin in psbt_in.hd_keypaths.items():
-                    if origin.fingerprint == master_fp:
-                        if not multisig:
-                            process_origin(origin)
-                        pubkeys[input_num] = key
+            if psbt_in.non_witness_utxo and use_trusted_segwit:
+                ledger_prevtx = bitcoinTransaction(psbt_in.non_witness_utxo.serialize())
+                segwit_inputs[-1].update(self.app.getTrustedInput(ledger_prevtx, txin.prevout.n))
 
-                for key, (leaf_hashes, origin) in psbt_in.tap_bip32_paths.items():
-                    # TODO: Support script path signing
-                    if key == psbt_in.tap_internal_key and origin.fingerprint == master_fp:
-                        process_origin(origin)
-                        pubkeys[input_num] = key
+            pubkeys = []
+            signature_attempts = []
 
-        # For each wallet, sign
-        for _, (_, addrtype, wallet, wallet_hmac) in sorted(wallets.items(), key=lambda y: y[1][0]):
-            if addrtype == AddressType.LEGACY:
-                # We need to remove witness_utxo for legacy inputs when signing with legacy otherwise signing will fail
-                for psbt_in in psbt2.inputs:
-                    utxo = None
-                    if psbt_in.witness_utxo:
-                        utxo = psbt_in.witness_utxo
-                    if utxo is None:
-                        continue
-                    is_wit, _, _ = is_witness(utxo.scriptPubKey)
-                    if not is_wit:
-                        psbt_in.witness_utxo = None
+            # Save scriptcode for later signing
+            script_codes[i_num] = scriptcode
 
-            input_sigs = self.client.sign_psbt(psbt2, wallet, wallet_hmac)
+            # Find which pubkeys could sign this input (should be all?)
+            for pubkey in psbt_in.hd_keypaths.keys():
+                if hash160(pubkey) in scriptcode or pubkey in scriptcode:
+                    pubkeys.append(pubkey)
 
-            for idx, pubkey, sig in input_sigs:
-                psbt_in = psbt2.inputs[idx]
+            # Figure out which keys in inputs are from our wallet
+            for pubkey in pubkeys:
+                keypath = psbt_in.hd_keypaths[pubkey]
+                if master_fpr == keypath.fingerprint:
+                    # Add the keypath strings
+                    keypath_str = keypath.get_derivation_path()[2:] # Drop the leading m/
+                    signature_attempts.append((keypath_str, pubkey))
 
-                utxo = None
-                if psbt_in.witness_utxo:
-                    utxo = psbt_in.witness_utxo
-                if psbt_in.non_witness_utxo:
-                    assert psbt_in.prev_out is not None
-                    utxo = psbt_in.non_witness_utxo.vout[psbt_in.prev_out]
-                assert utxo is not None
+            all_signature_attempts[i_num] = signature_attempts
 
-                is_wit, wit_ver, _ = utxo.is_witness()
+        # Sign any segwit inputs
+        if has_segwit:
+            # Process them up front with all scriptcodes blank
+            blank_script_code = bytearray()
+            for i in range(len(segwit_inputs)):
+                self.app.startUntrustedTransaction(i == 0, i, segwit_inputs, script_codes[i] if use_trusted_segwit else blank_script_code, c_tx.nVersion)
 
-                if is_wit and wit_ver >= 1:
-                    # TODO: Deal with script path signatures
-                    # For now, assume key path signature
-                    psbt_in.tap_key_sig = sig
-                else:
-                    psbt_in.partial_sigs[pubkey] = sig
+            # Number of unused fields for Nano S, only changepath and transaction in bytes req
+            self.app.finalizeInput(b"DUMMY", -1, -1, change_path, tx_bytes)
 
-        # Extract the sigs from psbt2 and put them into tx
-        for sig_in, psbt_in in zip(psbt2.inputs, tx.inputs):
-            psbt_in.partial_sigs.update(sig_in.partial_sigs)
-            psbt_in.tap_script_sigs.update(sig_in.tap_script_sigs)
-            if len(sig_in.tap_key_sig) != 0 and len(psbt_in.tap_key_sig) == 0:
-                psbt_in.tap_key_sig = sig_in.tap_key_sig
+            # For each input we control do segwit signature
+            for i in range(len(segwit_inputs)):
+                for signature_attempt in all_signature_attempts[i]:
+                    self.app.startUntrustedTransaction(False, 0, [segwit_inputs[i]], script_codes[i], c_tx.nVersion)
+                    psbt.inputs[i].partial_sigs[signature_attempt[1]] = self.app.untrustedHashSign(signature_attempt[0], "", c_tx.nLockTime, 0x01)
+        elif has_legacy:
+            first_input = True
+            # Legacy signing if all inputs are legacy
+            for i in range(len(legacy_inputs)):
+                for signature_attempt in all_signature_attempts[i]:
+                    assert psbt.inputs[i].non_witness_utxo is not None
+                    self.app.startUntrustedTransaction(first_input, i, legacy_inputs, script_codes[i], c_tx.nVersion)
+                    self.app.finalizeInput(b"DUMMY", -1, -1, change_path, tx_bytes)
+                    psbt.inputs[i].partial_sigs[signature_attempt[1]] = self.app.untrustedHashSign(signature_attempt[0], "", c_tx.nLockTime, 0x01)
+                    first_input = False
 
-        return tx
+        # Send PSBT back
+        return psbt
 
     @ledger_exception
     def sign_message(self, message: Union[str, bytes], keypath: str) -> str:
         if not check_keypath(keypath):
-            raise ValueError("Invalid keypath")
-
-        # Ledger requires the character "'" for hardened derivations since version 2.0.0
-        keypath = keypath.replace("h", "'")
-
-        return self.client.sign_message(message, keypath)
-
-    def _get_singlesig_default_wallet_policy(self, addr_type: AddressType, account: int) -> WalletPolicy:
-        if addr_type == AddressType.LEGACY:
-            template = "pkh(@0/**)"
-        elif addr_type == AddressType.WIT:
-            template = "wpkh(@0/**)"
-        elif addr_type == AddressType.SH_WIT:
-            template = "sh(wpkh(@0/**))"
-        elif addr_type == AddressType.TAP:
-            template = "tr(@0/**)"
+            raise BadArgumentError("Invalid keypath")
+        if isinstance(message, str):
+            msg_bytes = bytearray(message, 'utf-8')
         else:
-            BadArgumentError("Unknown address type")
+            msg_bytes = bytearray(message)
+        keypath = keypath[2:]
+        # First display on screen what address you're signing for
+        self.app.getWalletPublicKey(keypath, True)
+        self.app.signMessagePrepare(keypath, msg_bytes)
+        signature = self.app.signMessageSign()
 
-        path = [H_(get_bip44_purpose(addr_type)), H_(get_bip44_chain(self.chain)), H_(account)]
+        # Make signature into standard bitcoin format
+        rLength = signature[3]
+        r = int.from_bytes(signature[4: 4 + rLength], byteorder="big", signed=True)
+        s = int.from_bytes(signature[4 + rLength + 2:], byteorder="big", signed=True)
 
-        # Build a PubkeyProvider for the key we're going to use
-        origin = KeyOriginInfo(self.get_master_fingerprint(), path)
-        pk_prov = PubkeyProvider(origin, self.get_pubkey_at_path(f"m{origin._path_string()}").to_string(), None)
-        key_str = pk_prov.to_string(hardened_char="'")
+        sig = bytearray(chr(27 + 4 + (signature[0] & 0x01)), 'utf8') + r.to_bytes(32, byteorder="big", signed=False) + s.to_bytes(32, byteorder="big", signed=False)
 
-        # Make the Wallet object
-        return WalletPolicy(name="", descriptor_template=template, keys_info=[key_str])
+        return base64.b64encode(sig).decode('utf-8')
 
     @ledger_exception
     def display_singlesig_address(
@@ -416,29 +363,23 @@ class LedgerClient(HardwareWalletClient):
         keypath: str,
         addr_type: AddressType,
     ) -> str:
-        path = parse_path(keypath)
-
-        if isinstance(self.client, LegacyClient):
-            if addr_type == AddressType.LEGACY:
-                template = "pkh(@0/**)"
-            elif addr_type == AddressType.WIT:
-                template = "wpkh(@0/**)"
-            elif addr_type == AddressType.SH_WIT:
-                template = "sh(wpkh(@0/**))"
-            elif addr_type == AddressType.TAP:
-                BadArgumentError("Taproot is not supported by this version of the Groestlcoin App")
-            else:
-                BadArgumentError("Unknown address type")
-
-            origin = KeyOriginInfo(self.get_master_fingerprint(), path)
-            wallet = WalletPolicy(name="", descriptor_template=template, keys_info=["[{}]".format(origin.to_string(hardened_char="'"))])
+        if not check_keypath(keypath):
+            raise BadArgumentError("Invalid keypath")
+        bech32 = False
+        p2sh_p2wpkh = False
+        if addr_type == AddressType.SH_WIT:
+            p2sh_p2wpkh = True
+        elif addr_type == AddressType.WIT:
+            bech32 = True
+        elif addr_type == AddressType.LEGACY:
+            pass
+        elif addr_type == AddressType.TAP:
+            raise UnavailableActionError("Ledger does not support displaying Taproot addresses yet")
         else:
-            if not is_standard_path(path, addr_type, self.chain):
-                raise BadArgumentError("Ledger requires BIP 44 standard paths")
-
-            wallet = self._get_singlesig_default_wallet_policy(addr_type, path[2])
-
-        return self.client.get_wallet_address(wallet, None, path[-2], path[-1], True)
+            raise BadArgumentError("Unknown address type")
+        output = self.app.getWalletPublicKey(keypath[2:], True, p2sh_p2wpkh or bech32, bech32)
+        assert isinstance(output["address"], str)
+        return output['address'][12:-2] # HACK: A bug in getWalletPublicKey results in the address being returned as the string "bytearray(b'<address>')". This extracts the actual address to work around this.
 
     @ledger_exception
     def display_multisig_address(
@@ -446,39 +387,15 @@ class LedgerClient(HardwareWalletClient):
         addr_type: AddressType,
         multisig: MultisigDescriptor,
     ) -> str:
-        if isinstance(self.client, LegacyClient):
-            raise BadArgumentError("Displaying multisignature addresses is not supported by this version of the Groestlcoin App")
+        raise BadArgumentError("The Ledger Nano S and X do not support P2SH address display")
 
-        def is_valid_der_path(path: Optional[str]) -> bool:
-            if path is None:
-                return False
-            path_parts = path.split("/")
-            return len(path_parts) == 3 and path_parts[1] in ["0", "1"] and path_parts[2].isdigit() and 0 <= int(path_parts[2]) <= 0x7fffffff
-
-        if any(not is_valid_der_path(pk.deriv_path) for pk in multisig.pubkeys):
-            raise BadArgumentError("Ledger Groestlcoin app requires derivation paths ending with /0/* or /1/* for multisig")
-
-        if not (all(pk.deriv_path == multisig.pubkeys[0].deriv_path for pk in multisig.pubkeys)):
-            raise BadArgumentError("Ledger Groestlcoin app requires all derivation paths to end with /0/*, or all with /1/* for multisig")
-
-        if any(pk.origin is not None and len(pk.origin.path) > 4 for pk in multisig.pubkeys):
-            raise BadArgumentError("Ledger Groestlcoin app requires extended keys with derivation length at most 4")
-
-        def format_key_info(pubkey: PubkeyProvider) -> str:
-            assert pubkey.origin is not None and pubkey.extkey is not None
-            hardened_char = "'"
-            return f"[{pubkey.origin.to_string(hardened_char=hardened_char)}]{pubkey.extkey.to_string()}"
-
-        keys_info = [format_key_info(pk) for pk in multisig.pubkeys]
-
-        multisig_wallet = MultisigWallet(f"{multisig.thresh} of {len(keys_info)} Multisig", addr_type, multisig.thresh, keys_info=keys_info, sorted=multisig.is_sorted)
-        _, registered_hmac = self.client.register_wallet(multisig_wallet)
-
-        assert multisig.pubkeys[0].deriv_path is not None  # already checked above with is_valid_der_path
-        change = 0 if multisig.pubkeys[0].deriv_path[:3] == "/0/" else 1
-        address_index = int(multisig.pubkeys[0].deriv_path.split("/")[2])
-
-        return self.client.get_wallet_address(multisig_wallet, registered_hmac, change, address_index, True)
+    def display_bip388_policy_address(
+        self,
+        registered_descriptor: RegisteredDescriptor,
+        index: int,
+        multipath_index: int = 0,
+    ) -> str:
+        raise UnavailableActionError("The Ledger does not support BIP388 policy address display")
 
     def setup_device(self, label: str = "", passphrase: str = "") -> bool:
         """
@@ -513,7 +430,7 @@ class LedgerClient(HardwareWalletClient):
         raise UnavailableActionError('The Ledger Nano S and X do not support creating a backup via software')
 
     def close(self) -> None:
-        self.client.stop()
+        self.dongle.close()
 
     def prompt_pin(self) -> bool:
         """
@@ -539,14 +456,23 @@ class LedgerClient(HardwareWalletClient):
         """
         raise UnavailableActionError('The Ledger Nano S and X do not support toggling passphrase from the host')
 
+    def register_descriptor(self, name: str, descriptor: Descriptor) -> RegisteredDescriptor:
+        """
+        Ledgers using the legacy (btchip) app do not support registering descriptors.
+
+        :raises UnavailableActionError: Always, this function is unavailable
+        """
+        raise UnavailableActionError("The Ledger does not support descriptor registration")
+
     @ledger_exception
     def can_sign_taproot(self) -> bool:
         """
-        Ledgers support Taproot if the Groestlcoin App version greater than 2.0.0; support here is for versions 2.1.0 and above.
+        Ledgers support Taproot if the Groestlcoin App version greater than 2.0.0.
+        However HWI does not implement Taproot support for the Ledger yet.
 
-        :returns: True if Groestlcoin App version is greater than or equal to 2.1.0, and not the "Legacy" release. False otherwise.
+        :returns: False, always
         """
-        return isinstance(self.client, NewClient)
+        return False
 
 
 def enumerate(password: Optional[str] = None, expert: bool = False, chain: Chain = Chain.MAIN, allow_emulators: bool = False) -> List[Dict[str, Any]]:
@@ -579,7 +505,7 @@ def enumerate(password: Optional[str] = None, expert: bool = False, chain: Chain
             client = None
             with handle_errors(common_err_msgs["enumerate"], d_data):
                 try:
-                    client = LedgerClient(path, password)
+                    client = LedgerClient(path, password, expert, chain)
                     d_data['fingerprint'] = client.get_master_fingerprint().hex()
                     d_data['needs_pin_sent'] = False
                     d_data['needs_passphrase_sent'] = False

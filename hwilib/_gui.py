@@ -4,8 +4,6 @@ import base64
 import json
 import logging
 import sys
-import time
-from typing import Callable
 
 from . import commands, __version__
 from ._cli import HWIArgumentParser
@@ -13,7 +11,6 @@ from .errors import handle_errors, DEVICE_NOT_INITIALIZED
 from .common import AddressType, Chain
 
 try:
-    from .ui.ui_bitbox02pairing import Ui_BitBox02PairingDialog
     from .ui.ui_displayaddressdialog import Ui_DisplayAddressDialog
     from .ui.ui_getxpubdialog import Ui_GetXpubDialog
     from .ui.ui_getkeypooloptionsdialog import Ui_GetKeypoolOptionsDialog
@@ -28,7 +25,7 @@ except ImportError:
 
 from PySide2.QtGui import QRegExpValidator
 from PySide2.QtWidgets import QApplication, QDialog, QDialogButtonBox, QFileDialog, QLineEdit, QMessageBox, QMainWindow, QMenu
-from PySide2.QtCore import QCoreApplication, QRegExp, Signal, Slot
+from PySide2.QtCore import QRegExp, Signal, Slot
 
 def do_command(f, *args, **kwargs):
     result = {}
@@ -267,59 +264,6 @@ class GetKeypoolOptionsDialog(QDialog):
             self.ui.path_lineedit.setEnabled(True)
             self.ui.account_spinbox.setEnabled(False)
 
-try:
-    # Try to import bitbox02 things
-    # Not all dependencies may be available, in which case just ignore these two classes
-    # The code that needs this should already be (implicitly) guarded by bitbox02_lib imports working
-    # so these classes will not be referenced in that case.
-    from .devices.bitbox02_lib.util import BitBoxAppNoiseConfig
-
-    class BitBox02PairingDialog(QDialog):
-        def __init__(self, pairing_code: str, device_response: Callable[[], bool]):
-            super(BitBox02PairingDialog, self).__init__()
-            self.ui = Ui_BitBox02PairingDialog()
-            self.ui.setupUi(self)
-            self.setWindowTitle('Verify BitBox02 pairing code')
-            self.ui.pairingCode.setText(pairing_code.replace("\n", "<br>"))
-            self.ui.buttonBox.setEnabled(False)
-            self.device_response = device_response
-            self.painted = False
-
-        def paintEvent(self, ev):
-            super().paintEvent(ev)
-            self.painted = True
-
-        def enable_buttons(self):
-            self.ui.buttonBox.setEnabled(True)
-
-    class BitBox02NoiseConfig(BitBoxAppNoiseConfig):
-        """ GUI elements to perform the BitBox02 pairing and attestatoin check """
-
-        def show_pairing(self, code: str, device_response: Callable[[], bool]) -> bool:
-            dialog = BitBox02PairingDialog(code, device_response)
-            dialog.show()
-            # render the window since the next operation is blocking
-            while True:
-                QCoreApplication.processEvents()
-                if dialog.painted:
-                    break
-                time.sleep(0.1)
-            if not device_response():
-                return False
-            dialog.enable_buttons()
-            dialog.exec_()
-            return dialog.result() == QDialog.Accepted
-
-        def attestation_check(self, result: bool) -> None:
-            if not result:
-                QMessageBox.warning(
-                    None,
-                    "BitBox02 attestation check",
-                    "BitBox02 attestation check failed. Your BitBox02 might not be genuine. Please contact support@shiftcrypto.ch if the problem persists.",
-                )
-except ImportError:
-    pass
-
 class HWIQt(QMainWindow):
     def __init__(self, passphrase=None, chain=Chain.MAIN, allow_emulators: bool = False):
         super(HWIQt, self).__init__()
@@ -413,12 +357,9 @@ class HWIQt(QMainWindow):
         self.device_info = self.devices[index - 1]
         self.client = commands.get_client(self.device_info['model'], self.device_info['path'], self.passphrase, self.chain)
 
-        if self.device_info['type'] == 'bitbox02':
-            self.client.set_noise_config(BitBox02NoiseConfig())
-
-        self.ui.setpass_button.setEnabled(self.device_info['type'] != 'bitbox02')
+        self.ui.setpass_button.setEnabled(True)
         self.ui.signmsg_button.setEnabled(True)
-        self.ui.toggle_passphrase_button.setEnabled(self.device_info['type'] in ('trezor', 'keepkey', 'bitbox02', ))
+        self.ui.toggle_passphrase_button.setEnabled(self.device_info['type'] in ('trezor', 'keepkey', ))
 
         self.get_device_info()
 
@@ -521,7 +462,7 @@ class HWIQt(QMainWindow):
 
 def process_gui_commands(cli_args):
     parser = HWIArgumentParser(description='Hardware Wallet Interface Qt, version {}.\nInteractively access and send commands to a hardware wallet device with a GUI. Responses are in JSON format.'.format(__version__))
-    parser.add_argument('--password', '-p', help='Device password if it has one (e.g. DigitalBitbox)', default=None)
+    parser.add_argument('--password', '-p', help='Device password if it has one', default=None)
     parser.add_argument('--chain', help='Select chain to work with', type=Chain.argparse, choices=list(Chain), default=Chain.MAIN)
     parser.add_argument('--debug', help='Print debug statements', action='store_true')
     parser.add_argument('--version', action='version', version='%(prog)s {}'.format(__version__))

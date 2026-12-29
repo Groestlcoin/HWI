@@ -12,6 +12,7 @@ from .commands import (
     getdescriptors,
     prompt_pin,
     toggle_passphrase,
+    register_descriptor,
     restore_device,
     send_pin,
     setup_device,
@@ -56,8 +57,16 @@ from typing import (
 def backup_device_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, bool]:
     return backup_device(client, label=args.label, backup_passphrase=args.backup_passphrase)
 
-def displayaddress_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, str]:
-    return displayaddress(client, desc=args.desc, path=args.path, addr_type=args.addr_type)
+def displayaddress_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, Union[int, str]]:
+    return displayaddress(
+        client,
+        desc=args.desc,
+        path=args.path,
+        addr_type=args.addr_type,
+        registration=args.registration,
+        index=args.index,
+        multipath_index=args.multipath_index,
+    )
 
 def enumerate_handler(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return enumerate(password=args.password, expert=args.expert, chain=args.chain, allow_emulators=args.allow_emulators)
@@ -88,7 +97,7 @@ def signmessage_handler(args: argparse.Namespace, client: HardwareWalletClient) 
     return signmessage(client, message=args.message, path=args.path)
 
 def signtx_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, Union[bool, str]]:
-    return signtx(client, psbt=args.psbt)
+    return signtx(client, psbt=args.psbt, registrations=args.registrations)
 
 def wipe_device_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, bool]:
     return wipe_device(client)
@@ -105,6 +114,9 @@ def send_pin_handler(args: argparse.Namespace, client: HardwareWalletClient) -> 
 def install_udev_rules_handler(args: argparse.Namespace) -> Dict[str, bool]:
     return install_udev_rules('udev', args.location)
 
+def register_descriptor_handler(args: argparse.Namespace, client: HardwareWalletClient) -> Dict[str, str]:
+    return register_descriptor(client, args.name, args.descriptor)
+
 class HWIHelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
     pass
 
@@ -113,12 +125,12 @@ class HWIArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.formatter_class = HWIHelpFormatter
 
-    def print_usage(self, file: Optional[IO[str]] = None) -> None:
+    def print_usage(self, file: Optional[IO[str]] = None) -> None: # type: ignore[override]
         if file is None:
             file = sys.stderr
         super().print_usage(file)
 
-    def print_help(self, file: Optional[IO[str]] = None) -> None:
+    def print_help(self, file: Optional[IO[str]] = None) -> None: # type: ignore[override]
         if file is None:
             file = sys.stderr
         super().print_help(file)
@@ -136,7 +148,7 @@ def get_parser() -> HWIArgumentParser:
     parser = HWIArgumentParser(description='Hardware Wallet Interface, version {}.\nAccess and send commands to a hardware wallet device. Responses are in JSON format.'.format(__version__))
     parser.add_argument('--device-path', '-d', help='Specify the device path of the device to connect to')
     parser.add_argument('--device-type', '-t', help='Specify the type of device that will be connected. If `--device-path` not given, the first device of this type enumerated is used.')
-    parser.add_argument('--password', '-p', help='Device password if it has one (e.g. DigitalBitbox)')
+    parser.add_argument('--password', '-p', help='Device password if it has one')
     parser.add_argument('--stdinpass', help='Enter the device password on the command line', action='store_true')
     parser.add_argument('--chain', help='Select chain to work with', type=Chain.argparse, choices=list(Chain), default=Chain.MAIN) # type: ignore
     parser.add_argument('--debug', help='Print debug statements', action='store_true')
@@ -161,6 +173,12 @@ def get_parser() -> HWIArgumentParser:
 
     signtx_parser = subparsers.add_parser('signtx', help='Sign a PSBT')
     signtx_parser.add_argument('psbt', help='The Partially Signed Bitcoin Transaction to sign')
+    signtx_parser.add_argument(
+        '--registration',
+        dest='registrations',
+        action='append',
+        help='Registration returned by the registerdescriptor command; may be specified multiple times',
+    )
     signtx_parser.set_defaults(func=signtx_handler)
 
     getxpub_parser = subparsers.add_parser('getxpub', help='Get an extended public key')
@@ -172,7 +190,7 @@ def get_parser() -> HWIArgumentParser:
     signmsg_parser.add_argument('path', help='The BIP 32 derivation path of the key to sign the message with')
     signmsg_parser.set_defaults(func=signmessage_handler)
 
-    getkeypool_parser = subparsers.add_parser('getkeypool', help='Get JSON array of keys that can be imported to groestlcoin Core with importmulti')
+    getkeypool_parser = subparsers.add_parser('getkeypool', help='Get JSON array of keys that can be imported to Groestlcoin Core with importmulti')
     kparg_group = getkeypool_parser.add_mutually_exclusive_group()
     kparg_group.add_argument('--keypool', action='store_true', dest='keypool', help='Indicates that the keys are to be imported to the keypool', default=True)
     kparg_group.add_argument('--nokeypool', action='store_false', dest='keypool', help='Indicates that the keys are not to be imported to the keypool', default=False)
@@ -194,7 +212,13 @@ def get_parser() -> HWIArgumentParser:
     group = displayaddr_parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--desc', help='Output Descriptor. E.g. wpkh([00000000/84h/17h/0h]xpub.../0/0), where 00000000 must match --fingerprint and xpub can be obtained with getxpub. See doc/descriptors.md in Groestlcoin Core')
     group.add_argument('--path', help='The BIP 32 derivation path of the key embedded in the address, default follows BIP43 convention, e.g. ``m/84h/17h/0h/1/*``')
+    group.add_argument('--registration', help='Registration returned by the registerdescriptor command')
     displayaddr_parser.add_argument("--addr-type", help="The address type to display", type=AddressType.argparse, choices=list(AddressType), default=AddressType.WIT) # type: ignore
+    displayaddr_policy_group = displayaddr_parser.add_argument_group("BIP388 policy")
+    displayaddr_policy_group.add_argument('--index', help='Address index to display from the policy', type=int)
+    displayaddr_multipath_group = displayaddr_policy_group.add_mutually_exclusive_group()
+    displayaddr_multipath_group.add_argument('--multipath-index', help='Multipath index to select from the policy', type=int)
+    displayaddr_multipath_group.add_argument('--change', help='Select the change branch (equivalent to --multipath-index 1)', action='store_const', const=1, dest='multipath_index')
     displayaddr_parser.set_defaults(func=displayaddress_handler)
 
     setupdev_parser = subparsers.add_parser('setup', help='Setup a device. Passphrase protection uses the password given by -p. Requires interactive mode')
@@ -224,6 +248,11 @@ def get_parser() -> HWIArgumentParser:
     sendpin_parser = subparsers.add_parser('sendpin', help='Send the numeric positions for your PIN to the device')
     sendpin_parser.add_argument('pin', help='The numeric positions of the PIN')
     sendpin_parser.set_defaults(func=send_pin_handler)
+
+    register_descriptor_parser = subparsers.add_parser("registerdescriptor", help="Register a descriptor with the device")
+    register_descriptor_parser.add_argument("name", help="A human readable name for this descriptor. May be used by the device to identify the descriptor being used.")
+    register_descriptor_parser.add_argument("descriptor", help="The descriptor to register.")
+    register_descriptor_parser.set_defaults(func=register_descriptor_handler)
 
     if sys.platform.startswith("linux"):
         udevrules_parser = subparsers.add_parser('installudevrules', help='Install and load the udev rule files for the hardware wallet devices')

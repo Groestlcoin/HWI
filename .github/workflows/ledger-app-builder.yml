@@ -1,0 +1,23 @@
+name: Ledger Groestlcoin App Builder
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        required: false
+        type: string
+        default: ubuntu-latest
+
+jobs:
+  build:
+    name: Build Groestlcoin App
+    runs-on: ${{ inputs.runs-on }}
+    container: ghcr.io/ledgerhq/ledger-app-builder/ledger-app-builder-legacy:latest
+    steps:
+      - run: |
+          git clone https://github.com/LedgerHQ/app-groestlcoin.git
+          cd app-groestlcoin
+          make DEBUG=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ledger_app
+          path: app-groestlcoin/bin/app.elf

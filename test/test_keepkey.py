@@ -55,7 +55,7 @@ class KeepkeyEmulator(DeviceEmulator):
         self.type = 'keepkey'
         self.path = 'udp:127.0.0.1:11044'
         self.fingerprint = '95d8f670'
-        self.master_xpub = "tpubDCknDegFqAdP4V2AhHhs635DPe8N1aTjfKE9m2UFbdej8zmeNbtqDzK59SxnsYSRSx5uS3AujbwgANUiAk4oHmDNUKoGGkWWUY6c48WgjEx"
+        self.master_xpub = "tpubDCknDegFqAdP4V2AhHhs635DPe8N1aTjfKE9m2UFbdej8zmeNbtqDzK59SxnsYSRSx5uS3AujbwgANUiAk4oHmDNUKoGGkWWUY6c43WBXfC"
         self.password = ""
         self.supports_ms_display = True
         self.supports_xpub_ms_display = False
@@ -64,6 +64,8 @@ class KeepkeyEmulator(DeviceEmulator):
         self.strict_bip48 = False
         self.include_xpubs = False
         self.supports_device_multiple_multisig = True
+        self.supports_legacy = True
+        self.supports_arbitrary_keypool_paths = True
 
     def start(self):
         super().start()
@@ -76,6 +78,10 @@ class KeepkeyEmulator(DeviceEmulator):
         sock.connect(('127.0.0.1', 11044))
         sock.settimeout(0)
         while True:
+            # Prevent CI from lingering until timeout:
+            if self.emulator_proc.poll() is not None:
+                raise RuntimeError(f"Keepkey simulator failed with exit code {self.emulator_proc.poll()}")
+
             try:
                 sock.sendall(b"PINGPING")
                 r = sock.recv(8)
@@ -191,7 +197,7 @@ class TestKeepkeyGetxpub(KeepkeyTestCase):
 
     def test_expert_getxpub(self):
         result = self.do_command(["-t", "keepkey", "-d", "udp:127.0.0.1:11044", "--expert", "--emulators", "getxpub", "m/44h/0h/0h/3"])
-        self.assertEqual(result['xpub'], 'xpub6FMafWAi3n3ET2rU5yQr16UhRD1Zx4dELmcEw3NaYeBaNnipcr2zjzYp1sNdwR3aTN37hxAqRWQ13AWUZr6L9jc617mU6EvgYXyBjXrEhgr')
+        self.assertEqual(result['xpub'], 'xpub6FMafWAi3n3ET2rU5yQr16UhRD1Zx4dELmcEw3NaYeBaNnipcr2zjzYp1sNdwR3aTN37hxAqRWQ13AWUZr6L9jc617mU6EvgYXyBjWeBKVg')
         self.assertFalse(result['testnet'])
         self.assertFalse(result['private'])
         self.assertEqual(result['depth'], 4)

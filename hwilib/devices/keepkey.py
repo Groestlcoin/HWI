@@ -4,13 +4,19 @@ Keepkey
 """
 
 from ..common import Chain
+from ..descriptor import (
+    Descriptor,
+    RegisteredDescriptor,
+)
 from ..errors import (
     DeviceAlreadyUnlockedError,
     DEVICE_NOT_INITIALIZED,
     DeviceNotReadyError,
     common_err_msgs,
     handle_errors,
+    UnavailableActionError,
 )
+from ..psbt import PSBT
 from .trezorlib import protobuf, messages
 from .trezorlib.transport import (
     hid,
@@ -31,6 +37,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
 )
 
 import sys
@@ -200,6 +207,23 @@ class KeepkeyClient(TrezorClient):
         :returns: False, always
         """
         return False
+
+    def sign_tx(
+        self,
+        psbt: PSBT,
+        registered_descriptors: Optional[Set[RegisteredDescriptor]] = None,
+    ) -> PSBT:
+        if registered_descriptors:
+            raise UnavailableActionError("The KeepKey does not support BIP388 policy signing")
+        return super().sign_tx(psbt, registered_descriptors)
+
+    def register_descriptor(self, name: str, descriptor: 'Descriptor') -> RegisteredDescriptor:
+        """
+        The KeepKey does not support registering descriptors
+
+        "raises UnavilableActionError: Always, this function is unavailable
+        """
+        raise UnavailableActionError("The KeepKey does not support registering descriptors")
 
 
 def enumerate(password: Optional[str] = None, expert: bool = False, chain: Chain = Chain.MAIN, allow_emulators: bool = False) -> List[Dict[str, Any]]:

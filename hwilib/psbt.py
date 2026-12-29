@@ -103,6 +103,9 @@ class PartiallySignedInput:
     PSBT_IN_TAP_BIP32_DERIVATION = 0x16
     PSBT_IN_TAP_INTERNAL_KEY = 0x17
     PSBT_IN_TAP_MERKLE_ROOT = 0x18
+    PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS = 0x1a
+    PSBT_IN_MUSIG2_PUB_NONCE = 0x1b
+    PSBT_IN_MUSIG2_PARTIAL_SIG = 0x1c
 
     def __init__(self, version: int) -> None:
         self.non_witness_utxo: Optional[CTransaction] = None
@@ -125,6 +128,9 @@ class PartiallySignedInput:
         self.tap_bip32_paths: Dict[bytes, Tuple[Set[bytes], KeyOriginInfo]] = {}
         self.tap_internal_key = b""
         self.tap_merkle_root = b""
+        self.musig2_participant_pubkeys: Dict[bytes, List[bytes]] = {}
+        self.musig2_pub_nonces: Dict[Tuple[bytes, bytes, Optional[bytes]], bytes] = {}
+        self.musig2_partial_sigs: Dict[Tuple[bytes, bytes, Optional[bytes]], bytes] = {}
         self.unknown: Dict[bytes, bytes] = {}
 
         self.version: int = version
@@ -153,7 +159,44 @@ class PartiallySignedInput:
         self.sequence = None
         self.time_locktime = None
         self.height_locktime = None
+        self.musig2_participant_pubkeys.clear()
+        self.musig2_pub_nonces.clear()
+        self.musig2_partial_sigs.clear()
         self.unknown.clear()
+
+    def has_fingerprint(self, fingerprint: bytes) -> bool:
+        """
+        Return whether this input contains a key with the specified fingerprint.
+        """
+        return any(
+            origin.fingerprint == fingerprint
+            for origin in self.hd_keypaths.values()
+        ) or any(
+            origin.fingerprint == fingerprint
+            for _, origin in self.tap_bip32_paths.values()
+        )
+
+    def has_signature(self, fingerprint: bytes) -> bool:
+        """
+        Return whether a key with the specified fingerprint has a signature.
+        """
+        for pubkey, origin in self.hd_keypaths.items():
+            if (
+                origin.fingerprint == fingerprint
+                and pubkey in self.partial_sigs
+            ):
+                return True
+        for pubkey, (leaf_hashes, origin) in self.tap_bip32_paths.items():
+            if origin.fingerprint != fingerprint:
+                continue
+            if not leaf_hashes and self.tap_key_sig:
+                return True
+            if any(
+                (pubkey, leaf_hash) in self.tap_script_sigs
+                for leaf_hash in leaf_hashes
+            ):
+                return True
+        return False
 
     def deserialize(self, f: Readable) -> None:
         """
@@ -238,6 +281,8 @@ class PartiallySignedInput:
                 witness_bytes = BufferedReader(BytesIO(deser_string(f))) # type: ignore
                 self.final_script_witness.deserialize(witness_bytes)
             elif key_type == PartiallySignedInput.PSBT_IN_PREVIOUS_TXID:
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_IN_PREVIOUS_TXID is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input previous txid is already provided")
                 elif len(key) != 1:
@@ -247,6 +292,8 @@ class PartiallySignedInput:
                     raise PSBTSerializationError("Previous txid is not 32 bytes")
                 self.prev_txid = txid
             elif key_type == PartiallySignedInput.PSBT_IN_OUTPUT_INDEX:
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_IN_OUTPUT_INDEX is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input previous output index is already provided")
                 elif len(key) != 1:
@@ -256,7 +303,8 @@ class PartiallySignedInput:
                     raise PSBTSerializationError("Previous output index is not 4 bytes")
                 self.prev_out = struct.unpack("<I", v)[0]
             elif key_type == PartiallySignedInput.PSBT_IN_SEQUENCE:
-                pass
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_IN_SEQUENCE is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input sequence is already provided")
                 elif len(key) != 1:
@@ -266,7 +314,8 @@ class PartiallySignedInput:
                     raise PSBTSerializationError("Input sequence is not 4 bytes")
                 self.sequence = struct.unpack("<I", v)[0]
             elif key_type == PartiallySignedInput.PSBT_IN_REQUIRED_TIME_LOCKTIME:
-                pass
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_IN_REQUIRED_TIME_LOCKTIME is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input required time based locktime is already provided")
                 elif len(key) != 1:
@@ -274,9 +323,13 @@ class PartiallySignedInput:
                 v = deser_string(f)
                 if len(v) != 4:
                     raise PSBTSerializationError("Input time based locktime is not 4 bytes")
-                self.time_locktime = struct.unpack("<I", v)[0]
+                time_locktime = struct.unpack("<I", v)[0]
+                if time_locktime < 500000000:
+                    raise PSBTSerializationError("Input time based locktime is less than 500000000")
+                self.time_locktime = time_locktime
             elif key_type == PartiallySignedInput.PSBT_IN_REQUIRED_HEIGHT_LOCKTIME:
-                pass
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_IN_REQUIRED_HEIGHT_LOCKTIME is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input required height based locktime index is already provided")
                 elif len(key) != 1:
@@ -284,7 +337,10 @@ class PartiallySignedInput:
                 v = deser_string(f)
                 if len(v) != 4:
                     raise PSBTSerializationError("Input height based locktime is not 4 bytes")
-                self.height_locktime = struct.unpack("<I", v)[0]
+                height_locktime = struct.unpack("<I", v)[0]
+                if height_locktime == 0 or height_locktime >= 500000000:
+                    raise PSBTSerializationError("Input height based locktime is not greater than 0 and less than 500000000")
+                self.height_locktime = height_locktime
             elif key_type == PartiallySignedInput.PSBT_IN_TAP_KEY_SIG:
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, input Taproot key signature already provided")
@@ -351,6 +407,51 @@ class PartiallySignedInput:
                 self.tap_merkle_root = deser_string(f)
                 if len(self.tap_merkle_root) != 32:
                     raise PSBTSerializationError("Input Taproot merkle root is not 32 bytes")
+            elif key_type == PartiallySignedInput.PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS:
+                if key in key_lookup:
+                    raise PSBTSerializationError("Duplicate key, input Musig2 participant pubkeys already provided")
+                elif len(key) != 1 + 33:
+                    raise PSBTSerializationError("Input Musig2 aggregate compressed pubkey is not 33 bytes")
+
+                pubkeys_cat = deser_string(f)
+                if len(pubkeys_cat) == 0:
+                    raise PSBTSerializationError("The list of compressed pubkeys for Musig2 cannot be empty")
+                if (len(pubkeys_cat) % 33) != 0:
+                    raise PSBTSerializationError("The compressed pubkeys for Musig2 must be exactly 33 bytes long")
+                pubkeys = []
+                for i in range(0, len(pubkeys_cat), 33):
+                    pubkeys.append(pubkeys_cat[i: i + 33])
+
+                self.musig2_participant_pubkeys[key[1:]] = pubkeys
+            elif key_type == PartiallySignedInput.PSBT_IN_MUSIG2_PUB_NONCE:
+                if key in key_lookup:
+                    raise PSBTSerializationError("Duplicate key, Musig2 public nonce already provided")
+                elif len(key) not in [1 + 33 + 33, 1 + 33 + 33 + 32]:
+                    raise PSBTSerializationError("Invalid key length for Musig2 public nonce")
+
+                providing_pubkey = key[1:1 + 33]
+                aggregate_pubkey = key[1 + 33:1 + 33 + 33]
+                tapleaf_hash = None if len(key) == 1 + 33 + 33 else key[1 + 33 + 33:]
+
+                public_nonces = deser_string(f)
+                if len(public_nonces) != 66:
+                    raise PSBTSerializationError("The length of the public nonces in Musig2 must be exactly 66 bytes")
+
+                self.musig2_pub_nonces[(providing_pubkey, aggregate_pubkey, tapleaf_hash)] = public_nonces
+            elif key_type == PartiallySignedInput.PSBT_IN_MUSIG2_PARTIAL_SIG:
+                if key in key_lookup:
+                    raise PSBTSerializationError("Duplicate key, Musig2 partial signature already provided")
+                elif len(key) not in [1 + 33 + 33, 1 + 33 + 33 + 32]:
+                    raise PSBTSerializationError("Invalid key length for Musig2 partial signature")
+
+                providing_pubkey = key[1:1 + 33]
+                aggregate_pubkey = key[1 + 33:1 + 33 + 33]
+                tapleaf_hash = None if len(key) == 1 + 33 + 33 else key[1 + 33 + 33:]
+
+                partial_sig = deser_string(f)
+                if len(partial_sig) != 32:
+                    raise PSBTSerializationError("The length of the partial signature in Musig2 must be exactly 32 bytes")
+                self.musig2_partial_sigs[(providing_pubkey, aggregate_pubkey, tapleaf_hash)] = partial_sig
             else:
                 if key in self.unknown:
                     raise PSBTSerializationError("Duplicate key, key for unknown value already provided")
@@ -441,6 +542,20 @@ class PartiallySignedInput:
             witstack = self.final_script_witness.serialize()
             r += ser_string(witstack)
 
+        for pk, pubkeys in self.musig2_participant_pubkeys.items():
+            r += ser_string(ser_compact_size(PartiallySignedInput.PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS) + pk)
+            r += ser_string(b''.join(pubkeys))
+
+        for (pk, aggpk, tapleaf_hash), pubnonce in self.musig2_pub_nonces.items():
+            key_value = pk + aggpk + (tapleaf_hash or b'')
+            r += ser_string(ser_compact_size(PartiallySignedInput.PSBT_IN_MUSIG2_PUB_NONCE) + key_value)
+            r += ser_string(pubnonce)
+
+        for (pk, aggpk, tapleaf_hash), partial_sig in self.musig2_partial_sigs.items():
+            key_value = pk + aggpk + (tapleaf_hash or b'')
+            r += ser_string(ser_compact_size(PartiallySignedInput.PSBT_IN_MUSIG2_PARTIAL_SIG) + key_value)
+            r += ser_string(partial_sig)
+
         if self.version >= 2:
             if len(self.prev_txid) != 0:
                 r += ser_string(ser_compact_size(PartiallySignedInput.PSBT_IN_PREVIOUS_TXID))
@@ -483,6 +598,7 @@ class PartiallySignedOutput:
     PSBT_OUT_TAP_INTERNAL_KEY = 0x05
     PSBT_OUT_TAP_TREE = 0x06
     PSBT_OUT_TAP_BIP32_DERIVATION = 0x07
+    PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS = 0x08
 
     def __init__(self, version: int) -> None:
         self.redeem_script = b""
@@ -493,6 +609,7 @@ class PartiallySignedOutput:
         self.tap_internal_key = b""
         self.tap_tree = b""
         self.tap_bip32_paths: Dict[bytes, Tuple[Set[bytes], KeyOriginInfo]] = {}
+        self.musig2_participant_pubkeys: Dict[bytes, List[bytes]] = {}
         self.unknown: Dict[bytes, bytes] = {}
 
         self.version: int = version
@@ -509,6 +626,7 @@ class PartiallySignedOutput:
         self.tap_bip32_paths.clear()
         self.amount = None
         self.script = b""
+        self.musig2_participant_pubkeys = {}
         self.unknown.clear()
 
     def deserialize(self, f: Readable) -> None:
@@ -548,6 +666,8 @@ class PartiallySignedOutput:
             elif key_type == PartiallySignedOutput.PSBT_OUT_BIP32_DERIVATION:
                 DeserializeHDKeypath(f, key, self.hd_keypaths, [34, 66])
             elif key_type == PartiallySignedOutput.PSBT_OUT_AMOUNT:
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_OUT_AMOUNT is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, output amount already provided")
                 elif len(key) != 1:
@@ -557,6 +677,8 @@ class PartiallySignedOutput:
                     raise PSBTSerializationError("Output amount is not 8 bytes")
                 self.amount = struct.unpack("<q", v)[0]
             elif key_type == PartiallySignedOutput.PSBT_OUT_SCRIPT:
+                if self.version == 0:
+                    raise PSBTSerializationError("PSBT_OUT_SCRIPT is not allowed in PSBTv0")
                 if key in key_lookup:
                     raise PSBTSerializationError("Duplicate key, output script already provided")
                 elif len(key) != 1:
@@ -589,6 +711,22 @@ class PartiallySignedOutput:
                 for i in range(0, num_hashes):
                     leaf_hashes.add(vs.read(32))
                 self.tap_bip32_paths[xonly] = (leaf_hashes, KeyOriginInfo.deserialize(vs.read()))
+            elif key_type == PartiallySignedOutput.PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS:
+                if key in key_lookup:
+                    raise PSBTSerializationError("Duplicate key, output Musig2 participant pubkeys already provided")
+                elif len(key) != 1 + 33:
+                    raise PSBTSerializationError("Output Musig2 aggregate compressed pubkey is not 33 bytes")
+
+                pubkeys_cat = deser_string(f)
+                if len(pubkeys_cat) == 0:
+                    raise PSBTSerializationError("The list of compressed pubkeys for Musig2 cannot be empty")
+                if (len(pubkeys_cat) % 33) != 0:
+                    raise PSBTSerializationError("The compressed pubkeys for Musig2 must be exactly 33 bytes long")
+                pubkeys = []
+                for i in range(0, len(pubkeys_cat), 33):
+                    pubkeys.append(pubkeys_cat[i: i + 33])
+
+                self.musig2_participant_pubkeys[key[1:]] = pubkeys
             else:
                 if key in self.unknown:
                     raise PSBTSerializationError("Duplicate key, key for unknown value already provided")
@@ -645,6 +783,11 @@ class PartiallySignedOutput:
                 value += lh
             value += origin.serialize()
             r += ser_string(value)
+
+        for pk, pubkeys in self.musig2_participant_pubkeys.items():
+            r += ser_string(ser_compact_size(
+                PartiallySignedOutput.PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS) + pk)
+            r += ser_string(b''.join(pubkeys))
 
         for key, value in sorted(self.unknown.items()):
             r += ser_string(key)
@@ -717,6 +860,7 @@ class PSBT(object):
 
         input_count = None
         output_count = None
+        found_unsigned_tx = False
 
         # Read loop
         while True:
@@ -743,7 +887,13 @@ class PSBT(object):
 
                 # read in value
                 tx_bytes = BufferedReader(BytesIO(deser_string(f))) # type: ignore
-                self.tx.deserialize(tx_bytes)
+                try:
+                    self.tx.deserialize_without_witness(tx_bytes)
+                except Exception:
+                    raise PSBTSerializationError("Global unsigned tx is invalid")
+                if len(tx_bytes.read(1)) > 0:
+                    raise PSBTSerializationError("Global unsigned tx is not serialized without witness")
+                found_unsigned_tx = True
 
                 # Make sure that all scriptSigs and scriptWitnesses are empty
                 for txin in self.tx.vin:
@@ -813,7 +963,7 @@ class PSBT(object):
         # Check PSBT version constraints
         if self.version == 0:
             # make sure that we got an unsigned tx
-            if self.tx.is_null():
+            if not found_unsigned_tx:
                 raise PSBTSerializationError("No unsigned transaction was provided")
             # Make sure no v2 fields are present
             if self.tx_version is not None:
@@ -839,7 +989,7 @@ class PSBT(object):
             if output_count is None:
                 raise PSBTSerializationError("PSBT_GLOBAL_OUTPUT_COUNT is required in PSBTv2")
             # Unsigned tx is disallowed
-            if not self.tx.is_null():
+            if found_unsigned_tx:
                 raise PSBTSerializationError("PSBT_GLOBAL_UNSIGNED_TX is not allowed in PSBTv2")
 
         # Read input data
@@ -955,10 +1105,10 @@ class PSBT(object):
         """
         # To make things easier, we split up the global transaction
         # and use the PSBTv2 fields for PSBTv0
-        if self.tx is not None:
+        if self.version == 0:
             self.setup_from_tx(self.tx)
 
-    def setup_from_tx(self, tx: CTransaction):
+    def setup_from_tx(self, tx: CTransaction) -> None:
         """
         Fills in the PSBTv2 fields for this PSBT given a transaction
 
@@ -1018,21 +1168,22 @@ class PSBT(object):
 
         :return: A CTransaction
         """
-        if not self.tx.is_null():
+        if self.version == 0:
             return self.tx
 
         assert self.tx_version is not None
 
         tx = CTransaction()
         tx.nVersion = self.tx_version
-        self.nLockTime = self.compute_lock_time()
+        tx.nLockTime = self.compute_lock_time()
 
         for psbt_in in self.inputs:
             assert psbt_in.prev_txid is not None
             assert psbt_in.prev_out is not None
-            assert psbt_in.sequence is not None
 
-            txin = CTxIn(COutPoint(uint256_from_str(psbt_in.prev_txid), psbt_in.prev_out), b"", psbt_in.sequence)
+            # If omitted, the sequence number is assumed to be the final sequence number
+            sequence = psbt_in.sequence if psbt_in.sequence is not None else 0xffffffff
+            txin = CTxIn(COutPoint(uint256_from_str(psbt_in.prev_txid), psbt_in.prev_out), b"", sequence)
             tx.vin.append(txin)
 
         for psbt_out in self.outputs:
@@ -1044,7 +1195,7 @@ class PSBT(object):
         tx.rehash()
         return tx
 
-    def _convert_version(self, version) -> None:
+    def _convert_version(self, version: int) -> None:
         self.version = version
         for psbt_in in self.inputs:
             psbt_in.version = version
@@ -1061,6 +1212,7 @@ class PSBT(object):
         """
         Sets this PSBT to version 0
         """
+        tx = self.get_unsigned_tx()
         self._convert_version(0)
-        self.tx = self.get_unsigned_tx()
+        self.tx = tx
         self.explicit_version = False

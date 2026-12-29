@@ -8,9 +8,14 @@ The :class:`HardwareWalletClient` is the class which all of the specific device 
 from typing import (
     Dict,
     Optional,
+    Set,
     Union,
 )
-from .descriptor import MultisigDescriptor
+from .descriptor import (
+    Descriptor,
+    MultisigDescriptor,
+    RegisteredDescriptor,
+)
 from .key import (
     ExtendedKey,
     get_bip44_purpose,
@@ -78,11 +83,16 @@ class HardwareWalletClient(object):
         raise NotImplementedError("The HardwareWalletClient base class "
                                   "does not implement this method")
 
-    def sign_tx(self, psbt: PSBT) -> PSBT:
+    def sign_tx(
+        self,
+        psbt: PSBT,
+        registered_descriptors: Optional[Set[RegisteredDescriptor]] = None,
+    ) -> PSBT:
         """
         Sign a partially signed bitcoin transaction (PSBT).
 
         :param psbt: The PSBT to sign
+        :param registered_descriptors: The registered BIP388 descriptor policies to sign with
         :return: The PSBT after being processed by the hardware wallet
         """
         raise NotImplementedError("The HardwareWalletClient base class "
@@ -134,6 +144,18 @@ class HardwareWalletClient(object):
         """
         raise NotImplementedError("The HardwareWalletClient base class "
                                   "does not implement this method")
+
+    def display_bip388_policy_address(
+        self,
+        registered_descriptor: RegisteredDescriptor,
+        index: int,
+        multipath_index: int = 0,
+    ) -> str:
+        """Display and return an address from a BIP388 descriptor policy."""
+
+        raise NotImplementedError(
+            "This device does not support BIP388 policy address display or it is not yet implemented"
+        )
 
     def wipe_device(self) -> bool:
         """
@@ -234,6 +256,16 @@ class HardwareWalletClient(object):
         Whether the device has a version that can sign for Taproot inputs
 
         :return: Whether Taproot is supported
+        """
+        raise NotImplementedError("The HardwareWalletClient base class "
+                                  "does not implement this method")
+
+    def register_descriptor(self, name: str, descriptor: 'Descriptor') -> RegisteredDescriptor:
+        """
+        Register a descriptor with the device
+
+        :return: The registration result string
+        :raises UnavilableActionError: if appropriate for the device.
         """
         raise NotImplementedError("The HardwareWalletClient base class "
                                   "does not implement this method")

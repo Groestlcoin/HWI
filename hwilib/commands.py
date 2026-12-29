@@ -27,7 +27,6 @@ from .key import (
     get_bip44_purpose,
     get_bip44_chain,
     H_,
-    HARDENED_FLAG,
     is_hardened,
     KeyOriginInfo,
     parse_path,
@@ -40,6 +39,7 @@ from .errors import (
 )
 from .descriptor import (
     Descriptor,
+    RegisteredDescriptor,
     parse_descriptor,
     MultisigDescriptor,
     TRDescriptor,
@@ -183,19 +183,28 @@ def getmasterxpub(client: HardwareWalletClient, addrtype: AddressType = AddressT
     """
     return {"xpub": client.get_master_xpub(addrtype, account).to_string()}
 
-def signtx(client: HardwareWalletClient, psbt: str) -> Dict[str, Union[bool, str]]:
+def signtx(
+    client: HardwareWalletClient,
+    psbt: str,
+    registrations: Optional[List[str]] = None,
+) -> Dict[str, Union[bool, str]]:
     """
     Sign a Partially Signed Bitcoin Transaction (PSBT) with the client.
 
     :param client: The client to interact with
     :param psbt: The PSBT to sign
+    :param registrations: Serialized registered descriptors for BIP388 policy signing
     :return: A dictionary containing the processed PSBT serialized in Base64.
         Returned as ``{"psbt": <base64 psbt string>}``.
     """
     # Deserialize the transaction
     tx = PSBT()
     tx.deserialize(psbt)
-    result = client.sign_tx(tx).serialize()
+    registered_descriptors = {
+        RegisteredDescriptor.deserialize(registration)
+        for registration in registrations or []
+    }
+    result = client.sign_tx(tx, registered_descriptors).serialize()
     return {"psbt": result, "signed": result != psbt}
 
 def getxpub(client: HardwareWalletClient, path: str, expert: bool = False) -> Dict[str, Any]:
@@ -328,18 +337,13 @@ def getdescriptor(
     origin = KeyOriginInfo(master_fpr, parsed_path[:i])
     path_base = origin.get_derivation_path()
 
-    path_suffix = ""
-    for p in parsed_path[i:]:
-        hardened = is_hardened(p)
-        p &= ~HARDENED_FLAG
-        path_suffix += "/{}{}".format(p, "h" if hardened else "")
-    path_suffix += "/*"
+    path_suffix = [[p] for p in parsed_path[i:]]
 
     # Get the key at the base
     if client.xpub_cache.get(path_base) is None:
         client.xpub_cache[path_base] = client.get_pubkey_at_path(path_base).to_string()
 
-    pubkey = PubkeyProvider(origin, client.xpub_cache.get(path_base, ""), path_suffix)
+    pubkey = PubkeyProvider(origin, client.xpub_cache.get(path_base, ""), path_suffix, 0, True)
     if addr_type is AddressType.LEGACY:
         return PKHDescriptor(pubkey)
     elif addr_type is AddressType.SH_WIT:
@@ -441,8 +445,11 @@ def displayaddress(
     client: HardwareWalletClient,
     path: Optional[str] = None,
     desc: Optional[str] = None,
-    addr_type: AddressType = AddressType.WIT
-) -> Dict[str, str]:
+    addr_type: AddressType = AddressType.WIT,
+    registration: Optional[str] = None,
+    index: Optional[int] = None,
+    multipath_index: Optional[int] = None,
+) -> Dict[str, Union[int, str]]:
     """
     Display an address on the device for client.
     The address can be specified by the path with additional parameters, or by a descriptor.
@@ -451,10 +458,37 @@ def displayaddress(
     :param path: The path of the address to display. Mutually exclusive with ``desc``
     :param desc: The descriptor to display the address for. Mutually exclusive with ``path``
     :param addr_type: The address type to return. Only works with ``path``
+    :param registration: Serialized registered descriptor for BIP388 policy display
+    :param index: Address index to display for BIP388 policy mode
+    :param multipath_index: Multipath index to select for BIP388 policy mode
     :return: A dictionary containing the address displayed.
         Returned as ``{"address": <base58 or bech32 address string>}``.
     :raises: BadArgumentError: if an argument is malformed, missing, or conflicts.
     """
+    policy_mode = index is not None or registration is not None or multipath_index is not None
+    if policy_mode:
+        if registration is None:
+            raise BadArgumentError("Missing --registration")
+        if index is None:
+            raise BadArgumentError("Missing --index")
+        if index < 0:
+            raise BadArgumentError("Address index must be non-negative")
+        if multipath_index is None:
+            multipath_index = 0
+        elif multipath_index < 0:
+            raise BadArgumentError("Multipath index must be non-negative")
+
+        registered_descriptor = RegisteredDescriptor.deserialize(registration)
+        address = client.display_bip388_policy_address(
+            registered_descriptor,
+            index,
+            multipath_index,
+        )
+        return {
+            "address": address,
+            "index": index,
+            "multipath_index": multipath_index,
+        }
     if path is not None:
         return {"address": client.display_singlesig_address(path, addr_type)}
     elif desc is not None:
@@ -590,3 +624,16 @@ def install_udev_rules(source: str, location: str) -> Dict[str, bool]:
         from .udevinstaller import UDevInstaller
         return {"success": UDevInstaller.install(source, location)}
     raise NotImplementedError("udev rules are not needed on your platform")
+
+
+def register_descriptor(client: HardwareWalletClient, name: str, descriptor: str) -> Dict[str, str]:
+    """
+    Register a descriptor with the device.
+
+    Returns any information that will be needed in the future to inform the
+    device about the descriptor to sign with. Some devices do not require any
+    information and will return nothing.
+
+    :return: A dictionary with the ``registration`` key containing a string
+    """
+    return {"registration": client.register_descriptor(name, parse_descriptor(descriptor)).serialize()}

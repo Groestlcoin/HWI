@@ -98,13 +98,5 @@ Device APIs
    :members:
 .. automodule:: hwilib.devices.trezor
    :members:
-.. automodule:: hwilib.devices.digitalbitbox
-   :members:
-.. automodule:: hwilib.devices.bitbox02
-   :members:
 .. automodule:: hwilib.devices.keepkey
-   :members:
-.. automodule:: hwilib.devices.coldcard
-   :members:
-.. automodule:: hwilib.devices.jade
    :members:

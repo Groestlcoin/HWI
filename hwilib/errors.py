@@ -16,7 +16,8 @@ from contextlib import contextmanager
 NO_DEVICE_TYPE = -1 #: Device type was not specified
 MISSING_ARGUMENTS = -2 #: Arguments are missing
 DEVICE_CONN_ERROR = -3 #: Error connecting to the device
-UNKNWON_DEVICE_TYPE = -4 #: Device type is unknown
+UNKNOWN_DEVICE_TYPE = -4 #: Device type is unknown
+UNKNWON_DEVICE_TYPE = UNKNOWN_DEVICE_TYPE #: Deprecated misspelling of :data:`UNKNOWN_DEVICE_TYPE`, kept for compatibility
 INVALID_TX = -5 #: Transaction is invalid
 NO_PASSWORD = -6 #: No password provided, but one is needed
 BAD_ARGUMENT = -7 #: Bad, malformed, or conflicting argument was provided
@@ -31,6 +32,7 @@ DEVICE_BUSY = -15 #: Device is busy
 NEED_TO_BE_ROOT = -16 #: User needs to be root to perform action
 HELP_TEXT = -17 #: Help text was requested by the user
 DEVICE_NOT_INITIALIZED = -18 #: Device is not initialized
+INVALID_POLICY = -19 #: Supplied descriptor cannot become a valid BIP 388 wallet policy
 
 # Exceptions
 class HWWError(Exception):
@@ -122,13 +124,13 @@ class DeviceAlreadyUnlockedError(HWWError):
 
 class UnknownDeviceError(HWWError):
     """
-    :class:`HWWError` for :data:`DEVICE_TYPE`
+    :class:`HWWError` for :data:`UNKNOWN_DEVICE_TYPE`
     """
     def __init__(self, msg: str):
         """
         :param msg: The error message
         """
-        HWWError.__init__(self, msg, UNKNWON_DEVICE_TYPE)
+        HWWError.__init__(self, msg, UNKNOWN_DEVICE_TYPE)
 
 class NotImplementedError(HWWError):
     """
@@ -204,6 +206,16 @@ class NeedsRootError(HWWError):
     def __init__(self, msg: str):
         HWWError.__init__(self, msg, NEED_TO_BE_ROOT)
 
+class InvalidPolicyError(HWWError):
+    """
+    :class:`HWWError` for :data:`INVALID_POLICY`
+    """
+    def __init__(self, msg: str):
+        """
+        :param msg: The error message
+        """
+        HWWError.__init__(self, msg, INVALID_POLICY)
+
 @contextmanager
 def handle_errors(
     msg: Optional[str] = None,
@@ -239,7 +251,6 @@ def handle_errors(
         if debug:
             import traceback
             traceback.print_exc()
-    return result
 
 
 common_err_msgs = {

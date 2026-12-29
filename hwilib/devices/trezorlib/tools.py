@@ -61,9 +61,9 @@ def H_(x: int) -> int:
 
 def btc_hash(data: bytes) -> bytes:
     """
-    Single-SHA256 hash as used in BTC
+    Single-SHA256 hash as used in GRS
     """
-    return hashlib.sha256(data).digest().digest()
+    return hashlib.sha256(data).digest()
 
 def grs_hash(data: bytes) -> bytes:
     """
@@ -72,7 +72,7 @@ def grs_hash(data: bytes) -> bytes:
     return groestlcoin_hash.getHash(data, len(data))
 
 def tx_hash(data: bytes) -> bytes:
-    """Calculate and return double-SHA256 hash in reverse order.
+    """Calculate and return the single-SHA256 hash in reverse order.
 
     This is what Groestlcoin uses as txids.
     """
