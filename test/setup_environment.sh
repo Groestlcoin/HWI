@@ -43,7 +43,7 @@ cd work
 # Pinned firmware versions
 TREZOR_VERSION="core/v2.9.6"
 KEEPKEY_VERSION="v7.10.0"
-SPECULOS_VERSION="ed952a54801f59a71399462b5422976d84c817bb"  # Requires Python >=3.10 (v0.25.11+)
+SPECULOS_VERSION="74f4d9afd430a5759838f19d2feb677cb5edd8ad"  # Requires Python >=3.10 (v0.25.11+); includes GCC 15 build fix
 
 
 if [[ -n ${build_trezor_1} || -n ${build_trezor_t} ]]; then
@@ -155,7 +155,7 @@ if [[ -n ${build_keepkey} ]]; then
     make
     cd ../../../
     export PATH=$PATH:`pwd`/nanopb/generator
-    cmake -C cmake/caches/emulator.cmake . -DNANOPB_DIR=nanopb/ -DPROTOC_BINARY=/usr/local/bin/protoc
+    cmake -C cmake/caches/emulator.cmake . -DNANOPB_DIR=nanopb/ -DPROTOC_BINARY=/usr/local/bin/protoc -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     make
     # Delete any emulator.img file
     find . -name "emulator.img" -exec rm {} \;

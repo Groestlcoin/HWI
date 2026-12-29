@@ -7,6 +7,7 @@ RUN apt-get install -y \
     g++-mingw-w64-x86-64 \
     faketime \
     dos2unix \
+    git \
     zip \
     wget
 

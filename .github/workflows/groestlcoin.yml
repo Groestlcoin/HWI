@@ -1,94 +1,139 @@
-name: CI
+name: Release builds
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 
 jobs:
-  windows:
-    runs-on: ubuntu-latest
+  linux-x86_64:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Builder image
-        env:
-          TARGET_OS: Windows
-        run: docker build --no-cache -t hwi-windows-builder-img -f contrib/build-wine.Dockerfile .
-      - name: Compile Windows binary
-        env:
-          TARGET_OS: Windows
-        run: docker run --name hwi-windows-builder-cont -v $PWD:/opt/hwi --rm  --workdir /opt/hwi hwi-windows-builder-img /bin/bash -c "contrib/build_wine.sh"
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hwi-${{ github.sha }}-windows
-          path: dist/*.zip
-          if-no-files-found: error
-          retention-days: 7
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: hwi-${{ github.sha }}-windows
-
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Builder image
+      - uses: actions/checkout@v7
+      - name: Build builder image
         run: docker build --no-cache -t hwi-linux-builder-img -f contrib/build.Dockerfile .
       - name: Compile Linux binary
-        run: docker run --name hwi-linux-builder-cont -v $PWD:/opt/hwi --rm  --workdir /opt/hwi hwi-linux-builder-img /bin/bash -c "contrib/build_bin.sh"
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        run: >
+          docker run --name hwi-linux-builder-cont
+          -v "$PWD:/opt/hwi" --rm --workdir /opt/hwi
+          hwi-linux-builder-img /bin/bash -c "
+            git config --global --add safe.directory /opt/hwi
+            contrib/build_bin.sh
+          "
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v7
         with:
-          name: hwi-${{ github.sha }}-linux
-          path: dist/hw*
+          name: hwi-${{ github.sha }}-linux-x86_64
+          path: dist/hwi-*-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 7
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+
+  linux-aarch64:
+    name: Linux aarch64
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build builder image
+        run: docker build --no-cache -t hwi-linux-arm64-builder-img -f contrib/build.Dockerfile .
+      - name: Compile Linux binary
+        run: >
+          docker run --name hwi-linux-arm64-builder-cont
+          -v "$PWD:/opt/hwi" --rm --workdir /opt/hwi
+          hwi-linux-arm64-builder-img /bin/bash -c "
+            git config --global --add safe.directory /opt/hwi
+            contrib/build_bin.sh --without-gui
+          "
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v7
         with:
-          name: hwi-${{ github.sha }}-linux
+          name: hwi-${{ github.sha }}-linux-aarch64
+          path: dist/hwi-*-linux-aarch64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-x86_64:
+    name: Windows x86_64
+    # Docker 29.4.2 on ubuntu-26.04 blocks the 32-bit socketcall syscall in its
+    # default seccomp profile, which breaks wineboot. ubuntu-24.04 ships
+    # Docker 28.0.4, which does not have this problem.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build builder image
+        run: docker build --no-cache -t hwi-windows-builder-img -f contrib/build-wine.Dockerfile .
+      - name: Compile Windows binary
+        run: >
+          docker run --name hwi-windows-builder-cont
+          -v "$PWD:/opt/hwi" --rm --workdir /opt/hwi
+          hwi-windows-builder-img /bin/bash -c "
+            git config --global --add safe.directory /opt/hwi
+            contrib/build_wine.sh
+          "
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: hwi-${{ github.sha }}-windows-x86_64
+          path: dist/hwi-*-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 7
 
   wheel-and-sdist:
-    runs-on: ubuntu-latest
+    name: Wheel and sdist
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Builder image
+      - uses: actions/checkout@v7
+      - name: Build builder image
         run: docker build --no-cache -t hwi-wheel-builder-img -f contrib/build.Dockerfile .
       - name: Compile wheel and sdist
-        run: docker run --name hwi-wheel-builder-cont -v $PWD:/opt/hwi --rm  --workdir /opt/hwi hwi-wheel-builder-img /bin/bash -c "contrib/build_dist.sh"
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        run: >
+          docker run --name hwi-wheel-builder-cont
+          -v "$PWD:/opt/hwi" --rm --workdir /opt/hwi
+          hwi-wheel-builder-img /bin/bash -c "
+            git config --global --add safe.directory /opt/hwi
+            contrib/build_dist.sh
+          "
+      - name: Upload wheel and sdist
+        uses: actions/upload-artifact@v7
         with:
           name: hwi-${{ github.sha }}-wheel-and-sdist
-          path: dist/
+          path: |
+            dist/hwi-*.whl
+            dist/hwi-*.tar.gz
           if-no-files-found: error
           retention-days: 7
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: hwi-${{ github.sha }}-wheel-and-sdist
 
-  macos-intel:
-    runs-on: macos-12
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-      - name: Install pyenv
-        run: brew install pyenv
-      - name: Install pyenv 3.10.20
-        run: PYTHON_CONFIGURE_OPTS="--enable-framework" BUILD_DATE="Jan  1 2019" BUILD_TIME="00:00:00" pyenv install 3.10.20
-      - name: Set local Python version to 3.10.20
-        run: pyenv local 3.10.20
-      - name: Compile OSX binary
-        run: ./contrib/build_bin.sh
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+      - name: Install pyenv and dependencies
+        run: brew install pyenv pyenv-virtualenv libusb
+      - name: Install Python 3.10.20
+        run: |
+          export PATH="$(brew --prefix)/bin:$PATH"
+          cat contrib/reproducible-python.diff | \
+            PYTHON_CONFIGURE_OPTS="--enable-framework" \
+            BUILD_DATE="Jan  1 2026" \
+            BUILD_TIME="00:00:00" \
+            pyenv install -kp 3.10.20
+      - name: Compile macOS binary
+        run: |
+          export PATH="$(brew --prefix)/bin:$PATH"
+          ./contrib/build_bin.sh
+      - name: Upload macOS binary
+        uses: actions/upload-artifact@v7
         with:
-          name: hwi-${{ github.sha }}-macos-intel
-          path: dist/hw*
+          name: hwi-${{ github.sha }}-mac-${{ matrix.arch }}
+          path: dist/hwi-*-mac-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 7
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: hwi-${{ github.sha }}-macos-intel

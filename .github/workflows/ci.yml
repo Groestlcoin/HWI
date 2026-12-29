@@ -55,7 +55,10 @@ jobs:
 
   wine-builder:
     name: Wine builder
-    runs-on: ubuntu-latest
+    # Docker 29.4.2 on ubuntu-26.04 blocks the 32-bit socketcall syscall in its
+    # default seccomp profile, which breaks wineboot. ubuntu-24.04 still ships
+    # Docker 28.0.4, which does not have this problem.
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v7

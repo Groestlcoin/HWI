@@ -25,7 +25,7 @@ $ git clone https://github.com/groestlcoin/groestlcoin.git
 $ cd groestlcoin
 $ cmake -B build
 $ cmake --build build
-$ build/src/groestlcoind -daemon -addresstype=bech32 -changetype=bech32
+$ build/bin/groestlcoind -daemon -addresstype=bech32 -changetype=bech32
 $ cd ..
 $ git clone https://github.com/groestlcoin/HWI.git
 $ cd HWI
@@ -53,12 +53,12 @@ $ ./hwi.py -f 8038ecd9 getkeypool 0 1000
 We now create a new Groestlcoin Core wallet and import the keys into Groestlcoin Core. The output is formatted properly for Groestlcoin Core so it can be copy and pasted.
 
 ```
-$ ../groestlcoin/src/groestlcoin-cli createwallet "trezor" true
+$ ../groestlcoin/build/bin/groestlcoin-cli createwallet "trezor" true
 {
   "name": "trezor",
   "warning": ""
 }
-$ ../groestlcoin/src/groestlcoin-cli -rpcwallet=trezor importmulti '[{"desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/0/*)#36sal9a4", "internal": false, "range": [0, 1000], "timestamp": "now", "keypool": true, "watchonly": true}, {"desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#nl2rc26w", "internal": true, "range": [0, 1000], "timestamp": "now", "keypool": true, "watchonly": true}]'
+$ ../groestlcoin/build/bin/groestlcoin-cli -rpcwallet=trezor importmulti '[{"desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/0/*)#36sal9a4", "internal": false, "range": [0, 1000], "timestamp": "now", "keypool": true, "watchonly": true}, {"desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#nl2rc26w", "internal": true, "range": [0, 1000], "timestamp": "now", "keypool": true, "watchonly": true}]'
 
 [
   {
@@ -76,11 +76,11 @@ If the wallet was previously used, you will need to rescan the blockchain. You c
 Here are some examples (`<blockheight>` refers to a block height before the wallet was created).
 
 ```
-$ ../groestlcoin/src/groestlcoin-cli rescanblockchain <blockheight>
-$ ../groestlcoin/src/groestlcoin-cli rescanblockchain 500000 # Rescan from block 500000
+$ ../groestlcoin/build/bin/groestlcoin-cli rescanblockchain <blockheight>
+$ ../groestlcoin/build/bin/groestlcoin-cli rescanblockchain 500000 # Rescan from block 500000
 
-$ ../groestlcoin/src/groestlcoin-cli -rpcwallet=trezor importmulti '[{"internal": true, "timestamp": <blockheight>, "desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#qw4uzsdd", "keypool": true, "range": [0, 1000], "watchonly": true}]'
-$ ../groestlcoin/src/groestlcoin-cli -rpcwallet=trezor importmulti '[{"internal": true, "timestamp": 500000, "desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#qw4uzsdd", "keypool": true, "range": [0, 1000], "watchonly": true}]' # Imports and rescans from block 500000
+$ ../groestlcoin/build/bin/groestlcoin-cli -rpcwallet=trezor importmulti '[{"internal": true, "timestamp": <blockheight>, "desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#qw4uzsdd", "keypool": true, "range": [0, 1000], "watchonly": true}]'
+$ ../groestlcoin/build/bin/groestlcoin-cli -rpcwallet=trezor importmulti '[{"internal": true, "timestamp": 500000, "desc": "wpkh([8038ecd9/84h/17h/0h]xpub6DR4rqx16YnCcfwFqgwvJdKiWrjDRzqxYTY44aoyHwZDSeSB5n2tqt42aYr9qPKhSKUdftPdTjhHrKKD6WGKVbuyhMvGH76VyKKZubg8o4P/1/*)#qw4uzsdd", "keypool": true, "range": [0, 1000], "watchonly": true}]' # Imports and rescans from block 500000
 ```
 
 ## Usage

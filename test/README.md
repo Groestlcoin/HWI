@@ -27,7 +27,7 @@ The device tests also use `groestlcoind` (Groestlcoin Core's regtest mode).
 
 Artifacts are built into `test/work/`.
 
-`run_tests.py` runs the tests. By default it runs the non-device tests. Device tests can be run by passing the corresponding option (`--trezor-1`, `--trezor-t`, `--keepkey`, `--ledger`), and `--all` enables all of them. When running device tests, `groestlcoind` is started automatically from `--groestlcoind` (default `work/groestlcoin/build/src/groestlcoind`).
+`run_tests.py` runs the tests. By default it runs the non-device tests. Device tests can be run by passing the corresponding option (`--trezor-1`, `--trezor-t`, `--keepkey`, `--ledger`), and `--all` enables all of them. When running device tests, `groestlcoind` is started automatically from `--groestlcoind` (default `work/groestlcoin/build/bin/groestlcoind`).
 
 ```shell
 cd test

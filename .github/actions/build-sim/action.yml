@@ -22,8 +22,10 @@ runs:
           -o Acquire::https::Timeout=30
         )
         timeout 5m sudo apt-get "${apt_options[@]}" update
-        timeout 30m sudo apt-get "${apt_options[@]}" install -y gcc-arm-linux-gnueabihf libsdl2-image-dev libslirp-dev libpcsclite-dev ninja-build libltdl-dev
-        pip install poetry uv
+        timeout 30m sudo apt-get "${apt_options[@]}" install -y gcc-12 gcc-arm-linux-gnueabihf libsdl2-image-dev libslirp-dev libpcsclite-dev ninja-build libltdl-dev
+        # uv 0.14.0 rejects the scan-build==2.0.20 wheel pinned by trezor-firmware
+        # because of its invalid "analyze-c++" console script name.
+        pip install poetry 'uv<0.14'
         wget https://github.com/protocolbuffers/protobuf/releases/download/v22.0/protoc-22.0-linux-x86_64.zip
         sudo unzip protoc-22.0-linux-x86_64.zip -d /usr/local
         protoc --version
